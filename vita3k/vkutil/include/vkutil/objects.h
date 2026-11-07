@@ -40,6 +40,8 @@ struct Image {
     // should the existing image, view, sampler be destroyed when this image is destroyed?
     bool destroy_on_deletion = true;
 
+    uint64_t creation_serial = 0;
+
     Image();
     Image(uint32_t width, uint32_t height, vk::Format format);
     ~Image();

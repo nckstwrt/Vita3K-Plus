@@ -77,6 +77,9 @@ struct Framebuffer {
     vkutil::Image *raw_image = nullptr;
     // depth-stencil image used by the framebuffer
     vkutil::Image *ds_image = nullptr;
+    uint64_t color_serial = 0;
+    uint64_t raw_serial = 0;
+    uint64_t ds_serial = 0;
 };
 
 struct CastedTexture {

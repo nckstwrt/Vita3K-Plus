@@ -421,6 +421,8 @@ void VKSurfaceCache::destroy_surface(ColorSurfaceCacheInfo &info) {
     }
     info.casted_textures.clear();
 
+    if (info.alternate_view)
+        destroy_framebuffers(info.alternate_view);
     destroy_queue.add(info.alternate_view);
     destroy_queue.add(info.reinterpret_store_view);
     destroy_queue.add(info.linear_storage_view);
@@ -2625,11 +2627,26 @@ Framebuffer &VKSurfaceCache::retrieve_framebuffer_handle(MemState &mem, SceGxmCo
     color_storage_view_out = color_result.storage_view ? color_result.storage_view : color_result.view;
 
     std::pair<vk::ImageView, vk::ImageView> key = { color_view, ds_view };
+    const uint64_t color_serial = color_result.base_image->creation_serial;
+    const uint64_t raw_serial = color_result.raw_image ? color_result.raw_image->creation_serial : 0;
+    const uint64_t ds_serial = ds_result.base_image->creation_serial;
     auto it = framebuffer_array.find(key);
 
     if (it != framebuffer_array.end()) {
-        // we already created a framebuffer for this pair
-        return it->second;
+        Framebuffer &cached = it->second;
+        if (cached.base_image == color_result.base_image && cached.raw_image == color_result.raw_image && cached.ds_image == ds_result.base_image
+            && cached.color_serial == color_serial && cached.raw_serial == raw_serial && cached.ds_serial == ds_serial) {
+            // we already created a framebuffer for this pair
+            return cached;
+        }
+        static uint32_t stale_hits = 0;
+        if (++stale_hits <= 16 || stale_hits % 1000 == 0)
+            LOG_WARN("Cached framebuffer for colour view 0x{:X} and depth-stencil view 0x{:X} was built on images since destroyed: rebuilt (#{})",
+                std::bit_cast<uint64_t>(color_view), std::bit_cast<uint64_t>(ds_view), stale_hits);
+        vkutil::DestroyQueue &destroy_queue = state.frame().destroy_queue;
+        destroy_queue.add(cached.standard);
+        destroy_queue.add(cached.shader_interlock);
+        framebuffer_array.erase(it);
     }
 
     // make the framebuffer as big as possible
@@ -2656,7 +2673,8 @@ Framebuffer &VKSurfaceCache::retrieve_framebuffer_handle(MemState &mem, SceGxmCo
         fb_interlock = state.device.createFramebuffer(fb_info);
     }
 
-    return (framebuffer_array[key] = { fb_standard, fb_interlock, color_result.base_image, framebuffer_width, framebuffer_height, color_result.raw_image, ds_result.base_image });
+    return (framebuffer_array[key] = { fb_standard, fb_interlock, color_result.base_image, framebuffer_width, framebuffer_height, color_result.raw_image, ds_result.base_image,
+                color_serial, raw_serial, ds_serial });
 }
 
 std::map<Address, ColorSurfaceCacheInfo *>::iterator VKSurfaceCache::find_color_surface_containing(Address address, uint32_t size) {

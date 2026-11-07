@@ -22,9 +22,12 @@
 #include <util/align.h>
 #include <util/log.h>
 
+#include <atomic>
+
 namespace vkutil {
 
 static vma::Allocator allocator = nullptr;
+static std::atomic<uint64_t> image_creation_counter{ 0 };
 
 void init(vma::Allocator vma_allocator) {
     allocator = vma_allocator;
@@ -74,6 +77,7 @@ void Image::destroy() {
     if (image) {
         allocator.destroyImage(image, allocation);
         image = nullptr;
+        creation_serial = 0;
     }
 }
 
@@ -101,6 +105,7 @@ void Image::init_image(vk::ImageUsageFlags usage, vk::ComponentMapping mapping, 
     };
 
     std::tie(image, allocation) = allocator.createImage(image_info, vma_auto_alloc);
+    creation_serial = ++image_creation_counter;
 
     // only create a view if one of these flags is set
     constexpr vk::ImageUsageFlags view_usages = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eStorage;
@@ -288,6 +293,7 @@ void DestroyQueue::add_image(Image &image) {
     if (image.image) {
         add(image.image);
         image.image = nullptr;
+        image.creation_serial = 0;
         destroy_list.push_back(std::bit_cast<uint64_t>(image.allocation));
     }
 }
