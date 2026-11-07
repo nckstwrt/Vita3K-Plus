@@ -87,6 +87,8 @@ struct SpirvShaderParameters {
 
     // number of primary-attribute (pa) registers populated by the shader input setup
     std::uint32_t frag_input_pa_regs = 0;
+    // number of output (o) registers holding the framebuffer colour loaded at entry
+    std::uint32_t frag_color_out_regs = 0;
 
     std::map<std::uint32_t, SpirvUniformBufferInfo> buffers;
 

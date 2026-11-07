@@ -931,6 +931,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
                 }
 
                 utils::store(b, parameters, utils, features, target_to_store, source, 0b1111, 0);
+                parameters.frag_color_out_regs = std::max<std::uint32_t>(parameters.frag_color_out_regs, static_cast<std::uint32_t>(get_data_type_size(target_to_store.type)));
             }
         };
 

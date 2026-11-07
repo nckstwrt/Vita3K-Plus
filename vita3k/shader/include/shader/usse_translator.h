@@ -124,6 +124,11 @@ public:
             m_vpck_written_bytes[(static_cast<std::uint32_t>(RegisterBank::PRIMATTR) << 24) | (r & 0xFFFFFF)] = 0xF;
     }
 
+    void seed_entry_populated_output(std::uint32_t reg_count) {
+        for (std::uint32_t r = 0; r < reg_count; r++)
+            m_vpck_written_bytes[(static_cast<std::uint32_t>(RegisterBank::OUTPUT) << 24) | (r & 0xFFFFFF)] = 0xF;
+    }
+
 private:
     //
     // Translation helpers

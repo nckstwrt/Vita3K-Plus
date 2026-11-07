@@ -1147,6 +1147,9 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
     // TODO: Reuse this
     usse::USSERecompiler recomp(b, program, features, parameters, utils, end_hook_func, queries, render_info_id);
     recomp.visitor.seed_entry_populated_pa(parameters.frag_input_pa_regs);
+    constexpr bool keep_loaded_frag_color = true;
+    if (keep_loaded_frag_color)
+        recomp.visitor.seed_entry_populated_output(parameters.frag_color_out_regs);
 
     if (parameters.depth_mirror_id != 0) {
         recomp.visitor.frag_depth_id = b.createVariable(spv::NoPrecision, spv::StorageClassOutput, b.makeFloatType(32), "gl_FragDepth");
