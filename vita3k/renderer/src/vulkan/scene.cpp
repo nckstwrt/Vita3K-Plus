@@ -670,10 +670,21 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         context.curr_frag_ublock.set_texture_count(frag_render_data->texture_count);
     }
 
+    const bool flat_depth = !context.record.viewport_flat && context.record.z_scale == 0.0f && context.record.z_offset >= 0.0f && context.record.z_offset <= 1.0f;
+    const float min_depth = flat_depth ? context.record.z_offset : 0.0f;
+    const float max_depth = flat_depth ? context.record.z_offset : 1.0f;
+    if (context.viewport.minDepth != min_depth || context.viewport.maxDepth != max_depth) {
+        context.viewport.minDepth = min_depth;
+        context.viewport.maxDepth = max_depth;
+        context.render_cmd.setViewport(0, context.viewport);
+        if (flat_depth)
+            LOG_INFO_ONCE("Draws with a flat depth (viewport z scale 0, z offset {}) take it from the viewport depth range", context.record.z_offset);
+    }
+
     auto &vert_ublock = context.curr_vert_ublock.base_block;
     vert_ublock.viewport_flip = context.record.viewport_flip;
     vert_ublock.viewport_flag = (context.record.viewport_flat) ? 0.0f : 1.0f;
-    vert_ublock.z_offset = context.record.z_offset;
+    vert_ublock.z_offset = flat_depth ? 0.5f : context.record.z_offset;
     vert_ublock.z_scale = context.record.z_scale;
     vert_ublock.far_clip = draw_drops_fragments_beyond_far_plane(context.record) ? 1.0f : 0.0f;
     vert_ublock.screen_width = context.render_target->width / context.state.res_multiplier;
