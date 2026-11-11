@@ -131,22 +131,64 @@ void VKTextureCache::create_image(const vk::ImageCreateInfo &image_info) {
     cached_bytes += allocation_info.size;
 }
 
-void VKTextureCache::evict_entry(TextureCacheInfo &info, TextureCacheEntry &entry) {
+void VKTextureCache::evict_entry(TextureCacheInfo &info, TextureCacheEntry &entry, bool gpu_idle) {
+    const bool deferred = !gpu_idle;
+    {
+        VKContext *const context = reinterpret_cast<VKContext *>(state.context);
+        uint64_t waited = 0;
+        const bool waited_known = context && state.features.enable_memory_mapping;
+        if (waited_known) {
+            const std::lock_guard<std::mutex> lock(context->new_frame_mutex);
+            waited = context->last_frame_waited;
+        }
+        const uint64_t used = last_use_timestamp[info.index];
+        const bool in_flight = waited_known && used > waited;
+        DeviceLossTrace &trace = state.device_loss_trace;
+        const std::lock_guard<std::mutex> lock(trace.mutex);
+        if (!trace.evictions.empty())
+            trace.evictions[trace.evictions_total % trace.evictions.size()] = { std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                std::bit_cast<uint64_t>(entry.texture.image), std::bit_cast<uint64_t>(entry.texture.view), entry.image_bytes, current_frame, info.last_use_frame, context ? context->frame_timestamp : 0,
+                used, waited, entry.texture.width, entry.texture.height, static_cast<uint32_t>(entry.texture.format), deferred, waited_known, in_flight };
+        trace.evictions_total++;
+        if (in_flight) {
+            batch_in_flight++;
+            if (++trace.evictions_in_flight <= 32 || trace.evictions_in_flight % 1000 == 0)
+                LOG_WARN("[EVICT] {}x{} texture last bound in frame {} evicted in frame {} while the GPU has only confirmed frame {} done ({}, #{})", entry.texture.width, entry.texture.height,
+                    used, context->frame_timestamp, waited, deferred ? "queued for destruction" : "destroyed at once", trace.evictions_in_flight);
+        }
+    }
     forget_content(info);
     erase_key(info);
     info.texture_size = 0;
     info.dirty = false;
     info.use_hash = false;
     info.last_hash_scene = 0;
-    entry.texture.destroy();
-    cached_bytes -= entry.image_bytes;
-    entry.image_bytes = 0;
+    if (deferred) {
+        release_image(entry);
+    } else {
+        entry.texture.destroy();
+        cached_bytes -= entry.image_bytes;
+        entry.image_bytes = 0;
+    }
     entry.memory_needed = 0;
 }
 
-std::pair<uint32_t, vk::DeviceSize> VKTextureCache::evict_to_budget(const vk::DeviceSize incoming, const uint64_t min_age) {
+static void log_eviction_batch(VKTextureCache &cache, const char *why, uint32_t evicted, vk::DeviceSize freed, uint64_t youngest, uint64_t oldest, bool gpu_idle) {
+    if (!evicted)
+        return;
+    ++cache.eviction_batches;
+    if (cache.eviction_batches <= 64 || cache.eviction_batches % 64 == 0)
+        LOG_INFO("[EVICT] batch #{} ({}): {} textures {} KiB, idle {}..{} frames, texture frame {}, {} in flight, {} MiB cached of {} MiB, {}", cache.eviction_batches, why, evicted,
+            freed / 1024, youngest, oldest, cache.current_frame, cache.batch_in_flight, cache.cached_bytes / MiB(1), cache.memory_budget / MiB(1),
+            !gpu_idle ? "queued for destruction" : "destroyed at once");
+}
+
+std::pair<uint32_t, vk::DeviceSize> VKTextureCache::evict_to_budget(const vk::DeviceSize incoming, const uint64_t min_age, const bool gpu_idle) {
     uint32_t evicted = 0;
     vk::DeviceSize freed = 0;
+    uint64_t youngest = ~0ull;
+    uint64_t oldest = 0;
+    batch_in_flight = 0;
     for (auto *item = texture_queue.head->prev; cached_bytes + incoming > memory_budget && item != texture_queue.head; item = item->prev) {
         TextureCacheInfo &info = item->content;
         TextureCacheEntry &entry = textures[info.index];
@@ -155,15 +197,22 @@ std::pair<uint32_t, vk::DeviceSize> VKTextureCache::evict_to_budget(const vk::De
         if (current_frame - info.last_use_frame < min_age)
             break;
 
+        youngest = std::min(youngest, current_frame - info.last_use_frame);
+        oldest = std::max(oldest, current_frame - info.last_use_frame);
         freed += entry.image_bytes;
-        evict_entry(info, entry);
+        evict_entry(info, entry, gpu_idle);
         evicted++;
     }
+    log_eviction_batch(*this, gpu_idle ? "after an allocation failure" : "budget", evicted, freed, youngest, oldest, gpu_idle);
     return { evicted, freed };
 }
 
 uint64_t VKTextureCache::release_idle_textures() {
     uint64_t freed = 0;
+    uint32_t evicted = 0;
+    uint64_t youngest = ~0ull;
+    uint64_t oldest = 0;
+    batch_in_flight = 0;
     for (auto *item = texture_queue.head->prev; item != texture_queue.head; item = item->prev) {
         TextureCacheInfo &info = item->content;
         TextureCacheEntry &entry = textures[info.index];
@@ -172,9 +221,13 @@ uint64_t VKTextureCache::release_idle_textures() {
         if (current_frame - info.last_use_frame < evict_min_age)
             break;
 
+        youngest = std::min(youngest, current_frame - info.last_use_frame);
+        oldest = std::max(oldest, current_frame - info.last_use_frame);
         freed += entry.image_bytes;
         evict_entry(info, entry);
+        evicted++;
     }
+    log_eviction_batch(*this, "memory trim", evicted, freed, youngest, oldest, false);
     return freed;
 }
 
@@ -184,7 +237,7 @@ void VKTextureCache::recover_texture_memory() {
     for (int i = 0; i < MAX_FRAMES_RENDERING; i++)
         if (i != state.current_frame_idx)
             state.frames[i].destroy_queue.destroy_objects();
-    evict_to_budget(current_texture->memory_needed, evict_min_age_after_idle);
+    evict_to_budget(current_texture->memory_needed, evict_min_age_after_idle, true);
     LOG_WARN("Texture budget lowered to {} MiB ({} MiB cached)", memory_budget / MiB(1), cached_bytes / MiB(1));
 }
 
@@ -495,6 +548,8 @@ bool VKTextureCache::init(const bool hashless_texture_cache, const fs::path &tex
 void VKTextureCache::select(size_t index, const SceGxmTexture &texture) {
     current_texture = &textures[index];
     is_texture_transfer_ready = false;
+    if (const VKContext *const context = reinterpret_cast<VKContext *>(state.context))
+        last_use_timestamp[index] = context->frame_timestamp;
 }
 
 static vk::Format linear_to_srgb(const vk::Format format) {

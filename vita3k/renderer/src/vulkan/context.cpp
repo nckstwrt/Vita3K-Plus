@@ -77,6 +77,7 @@ void VKState::wait_thread_function(const MemState &mem) {
                 result = state.device.waitForFences(fences, VK_TRUE, 100'000'000ULL);
             } catch (const vk::SystemError &error) {
                 LOG_CRITICAL("Vulkan device lost while waiting for GPU work: {}", error.what());
+                state.report_device_loss("wait thread");
                 device_lost = true;
                 continue;
             }
@@ -106,13 +107,13 @@ void VKState::wait_thread_function(const MemState &mem) {
 
         if (!wait_request)
             break;
-        state.wait_last_kind.store(static_cast<int>(wait_request->index()), std::memory_order_relaxed); // seq-249
+        state.wait_last_kind.store(static_cast<int>(wait_request->index()), std::memory_order_relaxed);
         state.wait_last_epoch_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
 
         std::visit(overloaded{
                        [&](FenceWaitRequest &request) {
                            fences.push_back(request.fence);
-                           pending_max_serial = std::max(pending_max_serial, request.serial); // seq-248
+                           pending_max_serial = std::max(pending_max_serial, request.serial);
                        },
                        [&](NotificationRequest &request) {
                            if (request.notifications[0].address || request.notifications[1].address) {
@@ -193,7 +194,7 @@ void VKState::wait_thread_function(const MemState &mem) {
                            }
                        } },
             *wait_request);
-        state.wait_fences_pending.store(static_cast<uint32_t>(fences.size()), std::memory_order_relaxed); // seq-249
+        state.wait_fences_pending.store(static_cast<uint32_t>(fences.size()), std::memory_order_relaxed);
     }
 }
 
@@ -364,7 +365,7 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     // the GPU loads a force-loaded depth/stencil from memory
     constexpr bool load_shader_written_stencil = true;
     if (load_shader_written_stencil && ds_surface_fin != nullptr && stencil_load)
-        state.surface_cache.load_shader_written_stencil(scene_ex_loads_other_surface ? scene_ex_load_surface : *ds_surface_fin, framebuffer.ds_image);
+        state.surface_cache.load_shader_written_stencil(scene_ex_loads_other_surface ? scene_ex_load_surface : *ds_surface_fin, framebuffer.ds_image, mem);
 
     // make sure we are not keeping any texture from the previous pass
     // (textures can be still bound even though they are not used)
@@ -819,7 +820,7 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     state.general_queue.submit(submit_info, fence);
     cmdbuffers_to_submit.clear();
     state.frame().rendered_fences.push_back(fence);
-    state.submit_serial++; // seq-248
+    state.submit_serial++;
 
     // the vertex ring data of this submission stays untouched until its fence has signalled
     if (fence && vertex_stream_ring_buffer.handle() && (vertex_ring_marks.empty() || vertex_ring_marks.back().end != vertex_stream_ring_buffer.position()))

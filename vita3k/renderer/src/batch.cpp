@@ -220,7 +220,7 @@ static void process_batch(renderer::State &state, const FeatureState &features, 
             LOG_ERROR("Unimplemented command opcode {}", static_cast<int>(cmd->opcode));
         } else {
             CommandHelper helper(cmd);
-            state.last_cmd_opcode.store(static_cast<int>(cmd->opcode), std::memory_order_relaxed); // seq-249
+            state.last_cmd_opcode.store(static_cast<int>(cmd->opcode), std::memory_order_relaxed);
             state.last_cmd_epoch_ms.store(coarse_now_ms(), std::memory_order_relaxed);
             handler_fn(state, mem, config, helper, features, command_list.context);
             if (macrotile_scene_replay && cmd->opcode == CommandOpcode::SetContext && state.current_backend == Backend::Vulkan && command_list.context)
@@ -401,6 +401,7 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
     } catch (const std::exception &e) {
         // a lost device fails every later submit so stop drawing rather than let it reach std::terminate
         LOG_CRITICAL("Render thread stopped: {} (last command opcode {})", e.what(), state.last_cmd_opcode.load(std::memory_order_relaxed));
+        state.report_device_loss("render thread");
         state.render_abort = true;
         state.command_finish_one.notify_all();
     }

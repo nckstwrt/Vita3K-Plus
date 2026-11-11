@@ -241,6 +241,8 @@ struct State {
 
     virtual uint32_t diag_pipelines_created() const { return ~0u; }
 
+    virtual void report_device_loss(const char *where) {}
+
     virtual ~State() = default;
 
     fs::path texture_folder() const {

@@ -194,8 +194,6 @@ EXPORT(SceInt32, sceImeUpdate) {
 
     static std::atomic<uint32_t> delivered{ 0 };
     for (const uint32_t id : pending) {
-        // SceImeEventParam is a UNION: the old code wrote param.text and then param.caretIndex, which landed on top
-        // of text.preeditIndex. Each event fills only the member it owns (seq-256).
         SceImeEvent e{};
         e.id = id;
         switch (id) {

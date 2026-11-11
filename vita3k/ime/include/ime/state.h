@@ -46,7 +46,7 @@ struct Ime {
 
     bool state = false;
     SceImeEditText edit_text;
-    SceImeRect preedit_rect{}; // seq-256: reported with SCE_IME_EVENT_CHANGE_SIZE
+    SceImeRect preedit_rect{};
     SceImeParam param;
     std::string enter_label;
     std::u16string str;

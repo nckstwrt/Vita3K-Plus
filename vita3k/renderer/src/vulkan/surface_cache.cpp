@@ -3821,8 +3821,15 @@ void VKSurfaceCache::note_shader_written_memory(const Address address, const uin
     shader_written_memory.emplace_back(address, size);
 }
 
+uint32_t clamp_to_mapping(const VKState &state, const Address address, const uint64_t size) {
+    const auto mapping = state.mapped_memories.lower_bound(address);
+    if (mapping == state.mapped_memories.end() || static_cast<uint64_t>(mapping->first) + mapping->second.size <= address)
+        return 0;
+    return static_cast<uint32_t>(std::min<uint64_t>(size, static_cast<uint64_t>(mapping->first) + mapping->second.size - address));
+}
+
 // The GPU loads a force-loaded depth/stencil from memory, so a stencil plane that programs stored to is copied into the image
-void VKSurfaceCache::load_shader_written_stencil(const SceGxmDepthStencilSurface &depth_stencil, const vkutil::Image *ds_image) {
+void VKSurfaceCache::load_shader_written_stencil(const SceGxmDepthStencilSurface &depth_stencil, const vkutil::Image *ds_image, MemState &mem) {
     if (shader_written_memory.empty() || !depth_stencil.stencil_data)
         return;
 
@@ -3884,6 +3891,9 @@ void VKSurfaceCache::load_shader_written_stencil(const SceGxmDepthStencilSurface
     const vk::DeviceSize staged_bytes = align(static_cast<vk::DeviceSize>(dst_width) * dst_height, 4);
     if (dst_width == 0 || dst_height == 0 || !ensure_stencil_upload_scratch(staged_bytes))
         return;
+
+    if (state.mapping_method == MappingMethod::DoubleBuffer)
+        state.buffer_trapping.access_buffer(plane, clamp_to_mapping(state, plane, plane_end - plane), mem, true, true);
 
     vk::CommandBuffer cmd_buffer = reinterpret_cast<VKContext *>(state.context)->prerender_cmd;
     // the stores of the scenes before this one, and the previous upload's copy out of the staging buffer

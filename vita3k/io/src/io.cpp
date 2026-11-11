@@ -558,7 +558,7 @@ int effective_file_loading_delay(const int configured, const IOState &io) {
     return configured > 0 ? configured : io.title_file_loading_delay;
 }
 
-static constexpr bool IODIAG_ENABLED = false; // seq-185 diagnostic; served its purpose (GB3 stale pointer, KZ jump cadence). Off for commit.
+static constexpr bool IODIAG_ENABLED = false;
 
 void iodiag_log_read_dst(const char *kind, SceUID fd, SceOff offset, SceSize nbyte, int result,
     Address dst, const char *block, const char *thread) {

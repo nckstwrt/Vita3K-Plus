@@ -57,6 +57,8 @@ extern std::atomic<uint32_t> f10_sync_count;
 extern std::atomic<uint32_t> f10_skip_count;
 extern std::atomic<uint64_t> f10_repack_us;
 
+uint32_t clamp_to_mapping(const VKState &state, Address address, uint64_t size);
+
 struct SurfaceCacheInfo {
     vkutil::Image texture;
     SurfaceTiling tiling;
@@ -422,7 +424,7 @@ public:
     bool try_transfer_depth_gpu(Address src_address, Address dst_address, uint32_t width, uint32_t height);
 
     void note_shader_written_memory(Address address, uint32_t size);
-    void load_shader_written_stencil(const SceGxmDepthStencilSurface &depth_stencil, const vkutil::Image *ds_image);
+    void load_shader_written_stencil(const SceGxmDepthStencilSurface &depth_stencil, const vkutil::Image *ds_image, MemState &mem);
     void load_depth_stencil_from_surface(const SceGxmDepthStencilSurface &load_surface, vkutil::Image *store_image);
 
     void perform_pending_casts(VKContext &context, uint16_t vert_texture_count, uint16_t frag_texture_count);

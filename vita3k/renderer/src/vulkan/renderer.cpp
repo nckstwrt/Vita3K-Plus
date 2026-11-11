@@ -35,6 +35,7 @@
 #include <display/state.h>
 #include <kernel/state.h>
 #include <mem/functions.h>
+#include <mem/state.h>
 #include <shader/spirv_recompiler.h>
 #include <util/align.h>
 #include <util/android_driver.h>
@@ -164,6 +165,45 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_report_callback(
 
     debug_log_message(msg);
 
+    return VK_FALSE;
+}
+
+static constexpr bool DEVICE_LOSS_REPORT = true;
+static constexpr size_t DEVICE_LOSS_BINDING_RING = 32768;
+static constexpr size_t DEVICE_LOSS_EVICTION_RING = 4096;
+
+static int64_t device_loss_now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL address_binding_callback(
+    vk::DebugUtilsMessageSeverityFlagBitsEXT message_severity,
+    vk::DebugUtilsMessageTypeFlagsEXT message_type,
+    const vk::DebugUtilsMessengerCallbackDataEXT *callback_data,
+    void *user_data) {
+    if (!callback_data || !user_data || !(message_type & vk::DebugUtilsMessageTypeFlagBitsEXT::eDeviceAddressBinding))
+        return VK_FALSE;
+    const VkDeviceAddressBindingCallbackDataEXT *binding = nullptr;
+    for (auto *p = reinterpret_cast<const VkBaseInStructure *>(callback_data->pNext); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT) {
+            binding = reinterpret_cast<const VkDeviceAddressBindingCallbackDataEXT *>(p);
+            break;
+        }
+    }
+    if (!binding)
+        return VK_FALSE;
+    const uint64_t handle = callback_data->objectCount ? callback_data->pObjects[0].objectHandle : 0;
+    const vk::ObjectType type = callback_data->objectCount ? callback_data->pObjects[0].objectType : vk::ObjectType::eUnknown;
+    renderer::vulkan::DeviceLossTrace &trace = static_cast<renderer::vulkan::VKState *>(user_data)->device_loss_trace;
+    const std::lock_guard<std::mutex> lock(trace.mutex);
+    if (trace.bindings.empty())
+        return VK_FALSE;
+    trace.bindings[trace.bindings_total % trace.bindings.size()] = { device_loss_now_us(), binding->baseAddress, binding->size, handle, static_cast<uint32_t>(type),
+        binding->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT, (binding->flags & VK_DEVICE_ADDRESS_BINDING_INTERNAL_OBJECT_BIT_EXT) != 0 };
+    trace.bindings_total++;
+    if (trace.bindings_total <= 8)
+        LOG_INFO("[DEVLOSS] address binding report: {} {} 0x{:X} [0x{:X}, +0x{:X}){}", binding->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT ? "bind" : "unbind",
+            vk::to_string(type), handle, binding->baseAddress, binding->size, (binding->flags & VK_DEVICE_ADDRESS_BINDING_INTERNAL_OBJECT_BIT_EXT) ? " (driver internal)" : "");
     return VK_FALSE;
 }
 
@@ -777,6 +817,14 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
                 *it->second = true;
                 device_extensions.push_back(it->first.data());
             }
+            if (DEVICE_LOSS_REPORT && std::string_view(ext.extensionName.data()) == VK_EXT_DEVICE_FAULT_EXTENSION_NAME) {
+                support_device_fault = true;
+                device_extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+            }
+            if (DEVICE_LOSS_REPORT && std::string_view(ext.extensionName.data()) == VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME) {
+                support_address_binding_report = true;
+                device_extensions.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+            }
         }
 
         {
@@ -902,6 +950,17 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             support_pipeline_cache_control = static_cast<bool>(props.get<vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT>().pipelineCreationCacheControl);
         }
 
+        support_device_fault &= has_features2_khr;
+        if (support_device_fault) {
+            auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFaultFeaturesEXT>();
+            support_device_fault = static_cast<bool>(props.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault);
+        }
+        support_address_binding_report &= has_features2_khr && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDebugUtilsMessengerEXT != nullptr;
+        if (support_address_binding_report) {
+            auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceAddressBindingReportFeaturesEXT>();
+            support_address_binding_report = static_cast<bool>(props.get<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>().reportAddressBinding);
+        }
+
         constexpr bool raw_preserve_needs_interlock = false;
         features.preserve_f16_nan_as_u16 = static_cast<bool>(physical_device_features.independentBlend) && (!raw_preserve_needs_interlock || features.support_shader_interlock);
 
@@ -928,7 +987,9 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             vk::PhysicalDeviceShaderFloat16Int8Features,
             vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
             vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT,
-            vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT>
+            vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
+            vk::PhysicalDeviceFaultFeaturesEXT,
+            vk::PhysicalDeviceAddressBindingReportFeaturesEXT>
             device_info{
                 vk::DeviceCreateInfo{
                     .pEnabledFeatures = &enabled_features },
@@ -944,7 +1005,11 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
                 vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT{
                     .rasterizationOrderColorAttachmentAccess = VK_TRUE },
                 vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT{
-                    .pipelineCreationCacheControl = VK_TRUE }
+                    .pipelineCreationCacheControl = VK_TRUE },
+                vk::PhysicalDeviceFaultFeaturesEXT{
+                    .deviceFault = VK_TRUE },
+                vk::PhysicalDeviceAddressBindingReportFeaturesEXT{
+                    .reportAddressBinding = VK_TRUE }
             };
         device_info.get().setQueueCreateInfos(queue_infos);
         device_info.get().setPEnabledExtensionNames(device_extensions);
@@ -967,6 +1032,12 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         if (!support_pipeline_cache_control)
             device_info.unlink<vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT>();
 
+        if (!support_device_fault)
+            device_info.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
+
+        if (!support_address_binding_report)
+            device_info.unlink<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>();
+
         try {
             device = physical_device.createDevice(device_info.get());
         } catch (vk::NotPermittedError &) {
@@ -979,6 +1050,28 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             device = physical_device.createDevice(device_info.get());
         }
         VULKAN_HPP_DEFAULT_DISPATCHER.init(device);
+
+        device_loss_trace.evictions.resize(DEVICE_LOSS_EVICTION_RING);
+        if (support_address_binding_report) {
+            {
+                const std::lock_guard<std::mutex> lock(device_loss_trace.mutex);
+                device_loss_trace.bindings.resize(DEVICE_LOSS_BINDING_RING);
+            }
+            vk::DebugUtilsMessengerCreateInfoEXT binding_info{
+                .messageSeverity = vk::DebugUtilsMessageSeverityFlagBitsEXT::eVerbose | vk::DebugUtilsMessageSeverityFlagBitsEXT::eInfo
+                    | vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning | vk::DebugUtilsMessageSeverityFlagBitsEXT::eError,
+                .messageType = vk::DebugUtilsMessageTypeFlagBitsEXT::eDeviceAddressBinding,
+                .pfnUserCallback = address_binding_callback,
+                .pUserData = this
+            };
+            try {
+                address_binding_messenger = instance.createDebugUtilsMessengerEXT(binding_info);
+            } catch (const vk::SystemError &e) {
+                LOG_WARN("[DEVLOSS] address binding messenger not created: {}", e.what());
+                support_address_binding_report = false;
+            }
+        }
+        LOG_INFO("[DEVLOSS] device fault report {}, address binding report {}", support_device_fault ? "on" : "off", support_address_binding_report ? "on" : "off");
     }
 
     // Get Queues
@@ -1369,6 +1462,11 @@ void VKState::cleanup() {
     device.destroy(multithread_command_pool);
     multithread_command_pool = nullptr;
 
+    if (address_binding_messenger) {
+        instance.destroyDebugUtilsMessengerEXT(address_binding_messenger);
+        address_binding_messenger = nullptr;
+    }
+
     allocator.destroy();
 
     vkutil::deinit();
@@ -1716,7 +1814,7 @@ bool VKState::map_memory_page_table_fallback(MemState &mem, Ptr<void> address, u
 
     add_external_mapping(mem, address.address(), size, static_cast<uint8_t *>(buffer.mapped_data));
     mapped_memories[address.address()] = { address.address(), std::move(buffer), mapped_buffer, size, buffer_address };
-    mapped_memories[address.address()].gpu_offset = static_cast<uint32_t>(buffer_offset); // seq-251
+    mapped_memories[address.address()].gpu_offset = static_cast<uint32_t>(buffer_offset);
     note_page_table_skew(address.address(), size, static_cast<uint32_t>(buffer_offset));
     return true;
 }
@@ -1958,7 +2056,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
 
         add_external_mapping(mem, address.address(), size, static_cast<uint8_t *>(buffer.mapped_data));
         mapped_memories[address.address()] = { address.address(), std::move(buffer), mapped_buffer, size, buffer_address };
-        mapped_memories[address.address()].gpu_offset = static_cast<uint32_t>(buffer_offset); // seq-251
+        mapped_memories[address.address()].gpu_offset = static_cast<uint32_t>(buffer_offset);
         note_page_table_skew(address.address(), size, static_cast<uint32_t>(buffer_offset));
         break;
     }
@@ -2445,6 +2543,157 @@ void VKState::wait_gpu_idle() {
     }
 }
 
+void VKState::report_device_loss(const char *where) {
+    if (device_loss_trace.reported.exchange(true))
+        return;
+    const int64_t now = device_loss_now_us();
+    const auto ago = [now](int64_t t) { return static_cast<double>(now - t) / 1e6; };
+    LOG_CRITICAL("[DEVLOSS] report from the {}: device fault report {}, address binding report {}", where, support_device_fault ? "on" : "off", support_address_binding_report ? "on" : "off");
+
+    std::vector<uint64_t> fault_addresses;
+    if (support_device_fault && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT) {
+        VkDeviceFaultCountsEXT counts{};
+        counts.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT;
+        VkResult res = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT(device, &counts, nullptr);
+        LOG_CRITICAL("[DEVLOSS] fault counts: {} - {} address(es), {} vendor info(s), vendor binary {} bytes", vk::to_string(vk::Result(res)), counts.addressInfoCount, counts.vendorInfoCount, counts.vendorBinarySize);
+        std::vector<VkDeviceFaultAddressInfoEXT> address_infos(counts.addressInfoCount);
+        std::vector<VkDeviceFaultVendorInfoEXT> vendor_infos(counts.vendorInfoCount);
+        counts.vendorBinarySize = 0;
+        VkDeviceFaultInfoEXT info{};
+        info.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
+        info.pAddressInfos = address_infos.empty() ? nullptr : address_infos.data();
+        info.pVendorInfos = vendor_infos.empty() ? nullptr : vendor_infos.data();
+        res = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT(device, &counts, &info);
+        LOG_CRITICAL("[DEVLOSS] fault: {} - \"{}\"", vk::to_string(vk::Result(res)), std::string(info.description, strnlen(info.description, VK_MAX_DESCRIPTION_SIZE)));
+        for (uint32_t i = 0; i < counts.addressInfoCount && i < address_infos.size(); i++) {
+            const VkDeviceFaultAddressInfoEXT &a = address_infos[i];
+            LOG_CRITICAL("[DEVLOSS] fault address {}: {} 0x{:X} (precision 0x{:X})", i, vk::to_string(vk::DeviceFaultAddressTypeEXT(a.addressType)), a.reportedAddress, a.addressPrecision);
+            fault_addresses.push_back(a.reportedAddress);
+        }
+        for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendor_infos.size(); i++) {
+            const VkDeviceFaultVendorInfoEXT &v = vendor_infos[i];
+            LOG_CRITICAL("[DEVLOSS] vendor fault {}: \"{}\" code 0x{:X} data 0x{:X}", i, std::string(v.description, strnlen(v.description, VK_MAX_DESCRIPTION_SIZE)), v.vendorFaultCode, v.vendorFaultData);
+        }
+    }
+
+    std::vector<uint64_t> fault_handles;
+    {
+        const std::lock_guard<std::mutex> lock(device_loss_trace.mutex);
+        const auto &ring = device_loss_trace.bindings;
+        const uint64_t total = device_loss_trace.bindings_total;
+        const size_t kept = ring.empty() ? 0 : static_cast<size_t>(std::min<uint64_t>(total, ring.size()));
+        LOG_CRITICAL("[DEVLOSS] address binding events: {} recorded, the last {} kept", total, kept);
+        const auto binding_text = [&](const DeviceLossTrace::Binding &b) {
+            return fmt::format("{} {} 0x{:X} [0x{:X}, +0x{:X}){} {:.3f} s before", b.bind ? "bind" : "UNBIND", vk::to_string(vk::ObjectType(b.object_type)), b.handle, b.base, b.size,
+                b.internal ? " internal" : "", ago(b.time_us));
+        };
+        for (const uint64_t fault : fault_addresses) {
+            int shown = 0;
+            uint64_t best_gap = ~0ull;
+            size_t best = kept;
+            for (size_t k = 0; k < kept; k++) {
+                const DeviceLossTrace::Binding &b = ring[(total - 1 - k) % ring.size()];
+                if (fault >= b.base && fault - b.base < std::max<uint64_t>(b.size, 1)) {
+                    if (shown < 16)
+                        LOG_CRITICAL("[DEVLOSS] 0x{:X} at +0x{:X} of {}", fault, fault - b.base, binding_text(b));
+                    shown++;
+                    if (std::find(fault_handles.begin(), fault_handles.end(), b.handle) == fault_handles.end())
+                        fault_handles.push_back(b.handle);
+                } else {
+                    const uint64_t gap = fault >= b.base + b.size ? fault - (b.base + b.size) : b.base - fault;
+                    if (gap < best_gap) {
+                        best_gap = gap;
+                        best = k;
+                    }
+                }
+            }
+            if (!shown)
+                LOG_CRITICAL("[DEVLOSS] 0x{:X} is in no recorded binding{}", fault, best < kept ? fmt::format(", nearest is 0x{:X} away: {}", best_gap, binding_text(ring[(total - 1 - best) % ring.size()])) : std::string());
+        }
+        int unbinds = 0;
+        for (size_t k = 0; k < kept && unbinds < 16; k++) {
+            const DeviceLossTrace::Binding &b = ring[(total - 1 - k) % ring.size()];
+            if (!b.bind) {
+                LOG_CRITICAL("[DEVLOSS] recent {}", binding_text(b));
+                unbinds++;
+            }
+        }
+
+        const auto &ev = device_loss_trace.evictions;
+        const uint64_t ev_total = device_loss_trace.evictions_total;
+        const size_t ev_kept = ev.empty() ? 0 : static_cast<size_t>(std::min<uint64_t>(ev_total, ev.size()));
+        LOG_CRITICAL("[DEVLOSS] texture evictions: {} in total, {} of them before the GPU had confirmed their last frame done", ev_total, device_loss_trace.evictions_in_flight);
+        const auto eviction_text = [&](const DeviceLossTrace::Eviction &e) {
+            return fmt::format("image 0x{:X} view 0x{:X} {}x{} {} {} KiB, {:.3f} s before, {} - frame {} last bound {} (texture frames {} / {}), GPU done up to {}{}",
+                e.image, e.view, e.width, e.height, vk::to_string(vk::Format(e.format)), e.bytes / 1024, ago(e.time_us), e.deferred ? "queued for destruction" : "destroyed at once",
+                e.frame_timestamp, e.last_use_timestamp, e.texture_frame, e.last_use_frame, e.waited_known ? std::to_string(e.frame_waited) : std::string("unknown"), e.in_flight ? " IN FLIGHT" : "");
+        };
+        for (const uint64_t handle : fault_handles) {
+            for (size_t k = 0; k < ev_kept; k++) {
+                const DeviceLossTrace::Eviction &e = ev[(ev_total - 1 - k) % ev.size()];
+                if (e.image == handle || e.view == handle)
+                    LOG_CRITICAL("[DEVLOSS] faulting object 0x{:X} is an evicted texture: {}", handle, eviction_text(e));
+            }
+        }
+        for (size_t k = 0; k < ev_kept && k < 32; k++)
+            LOG_CRITICAL("[DEVLOSS] eviction -{}: {}", k, eviction_text(ev[(ev_total - 1 - k) % ev.size()]));
+    }
+
+    if (mem && !fault_addresses.empty()) {
+        std::shared_lock<std::shared_mutex> lock(mem->external_transition_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            LOG_CRITICAL("[DEVLOSS] guest mappings busy, not checked");
+        } else {
+            for (const uint64_t fault : fault_addresses) {
+                bool found = false;
+                uint64_t best_gap = ~0ull;
+                Address best_guest = 0;
+                for (const auto &[guest, mapping] : mapped_memories) {
+                    if (!mapping.buffer_address)
+                        continue;
+                    if (fault >= mapping.buffer_address && fault - mapping.buffer_address < mapping.size) {
+                        LOG_CRITICAL("[DEVLOSS] 0x{:X} is guest memory 0x{:X} (mapping 0x{:X} size 0x{:X})", fault, guest + static_cast<Address>(fault - mapping.buffer_address), guest, mapping.size);
+                        found = true;
+                        break;
+                    }
+                    const uint64_t gap = fault >= mapping.buffer_address + mapping.size ? fault - (mapping.buffer_address + mapping.size) : mapping.buffer_address - fault;
+                    if (gap < best_gap) {
+                        best_gap = gap;
+                        best_guest = guest;
+                    }
+                }
+                if (!found)
+                    LOG_CRITICAL("[DEVLOSS] 0x{:X} is outside the {} guest mappings (nearest: guest 0x{:X}, 0x{:X} away)", fault, mapped_memories.size(), best_guest, best_gap);
+            }
+        }
+    }
+
+    uint64_t available_kib = 0;
+    uint64_t total_kib = 0;
+    mem_diag::read_available_memory(available_kib, total_kib);
+    LOG_CRITICAL("[DEVLOSS] system memory available {} of {} MiB; texture cache {} MiB cached, budget {} MiB (default {}, floor {})", available_kib / 1024, total_kib / 1024,
+        texture_cache.cached_bytes / MiB(1), texture_cache.memory_budget / MiB(1), texture_cache.default_budget / MiB(1), texture_cache.budget_floor / MiB(1));
+    try {
+        const vma::TotalStatistics stats = allocator.calculateStatistics();
+        for (uint32_t h = 0; h < physical_device_memory.memoryHeapCount; h++) {
+            const vma::Statistics &s = stats.memoryHeap[h].statistics;
+            LOG_CRITICAL("[DEVLOSS] VMA heap {} ({} MiB): {} blocks {} MiB, {} allocations {} MiB", h, physical_device_memory.memoryHeaps[h].size / MiB(1), s.blockCount, s.blockBytes / MiB(1),
+                s.allocationCount, s.allocationBytes / MiB(1));
+        }
+    } catch (const std::exception &e) {
+        LOG_CRITICAL("[DEVLOSS] VMA statistics failed: {}", e.what());
+    }
+    if (VKContext *const vk_context = reinterpret_cast<VKContext *>(context)) {
+        uint64_t waited = 0;
+        {
+            const std::lock_guard<std::mutex> lock(vk_context->new_frame_mutex);
+            waited = vk_context->last_frame_waited;
+        }
+        LOG_CRITICAL("[DEVLOSS] frame {} (texture frame {}), GPU confirmed frames up to {}, submissions {} with {} completed", vk_context->frame_timestamp, texture_cache.current_frame, waited,
+            submit_serial, completed_serial.load(std::memory_order_relaxed));
+    }
+}
+
 #ifdef __ANDROID__
 void VKState::cleanup_failed_create() {
     screen_renderer.cleanup();
@@ -2466,6 +2715,11 @@ void VKState::cleanup_failed_create() {
     transfer_command_pool = nullptr;
     device.destroy(multithread_command_pool);
     multithread_command_pool = nullptr;
+
+    if (address_binding_messenger) {
+        instance.destroyDebugUtilsMessengerEXT(address_binding_messenger);
+        address_binding_messenger = nullptr;
+    }
 
     allocator.destroy();
 

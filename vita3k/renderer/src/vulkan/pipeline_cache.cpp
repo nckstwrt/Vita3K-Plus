@@ -1495,6 +1495,24 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
     } else {
         blend_attachments[0] = fragment_program.blending;
     }
+    // the stock Adreno driver drops a fragment program's buffer stores when the colour write mask is empty
+    if (state.is_adreno_stock && !is_fragment_disabled && !vertex_stores && (gxm_fragment_shader->program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) && !blend_attachments[0].colorWriteMask) {
+        const vk::Format store_draw_format = color::translate_format(record.color_base_format);
+        if (state.physical_device.getFormatProperties(store_draw_format).optimalTilingFeatures & vk::FormatFeatureFlagBits::eColorAttachmentBlend) {
+            blend_attachments[0] = vk::PipelineColorBlendAttachmentState{
+                .blendEnable = VK_TRUE,
+                .srcColorBlendFactor = vk::BlendFactor::eZero,
+                .dstColorBlendFactor = vk::BlendFactor::eOne,
+                .colorBlendOp = vk::BlendOp::eAdd,
+                .srcAlphaBlendFactor = vk::BlendFactor::eZero,
+                .dstAlphaBlendFactor = vk::BlendFactor::eOne,
+                .alphaBlendOp = vk::BlendOp::eAdd,
+                .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA
+            };
+        } else {
+            LOG_WARN_ONCE("A program that stores to memory with colour writes off draws to a {} target: not supported on the stock Adreno driver, its stores are lost", vk::to_string(store_draw_format));
+        }
+    }
     color_blending.attachmentCount = with_raw_attachment ? 2 : 1;
     color_blending.pAttachments = blend_attachments.data();
 

@@ -82,7 +82,11 @@ void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *
         const bool aliases_surface = context.state.surface_cache.sync_surface_for_gpu_read(data.address(), data_size_upload);
 
         if (!aliases_surface && context.state.mapping_method == MappingMethod::DoubleBuffer) {
-            context.state.buffer_trapping.access_buffer(data.address(), data_size_upload, mem, false, true);
+            uint32_t trapped_size = data_size_upload;
+            const uint32_t declared = program->uniform_buffer_sizes.at(block_num) * 4;
+            if ((program->written_uniform_buffers & (1u << block_num)) && declared > 0xFFFF)
+                trapped_size = std::max(trapped_size, clamp_to_mapping(context.state, data.address(), declared));
+            context.state.buffer_trapping.access_buffer(data.address(), trapped_size, mem, false, true);
             if ((program->dynamic_uniform_buffers & (1u << block_num)) && !context.state.has_shader_store)
                 copy_uniform_slack(context, mem, data.address(), data_size_upload);
         }

@@ -51,6 +51,43 @@ struct Viewport {
     uint32_t texture_height;
 };
 
+struct DeviceLossTrace {
+    struct Binding {
+        int64_t time_us;
+        uint64_t base;
+        uint64_t size;
+        uint64_t handle;
+        uint32_t object_type;
+        bool bind;
+        bool internal;
+    };
+    struct Eviction {
+        int64_t time_us;
+        uint64_t image;
+        uint64_t view;
+        uint64_t bytes;
+        // texture cache frames (eviction, last bind) and context frames (eviction, last bind, last one the GPU confirmed done)
+        uint64_t texture_frame;
+        uint64_t last_use_frame;
+        uint64_t frame_timestamp;
+        uint64_t last_use_timestamp;
+        uint64_t frame_waited;
+        uint32_t width;
+        uint32_t height;
+        uint32_t format;
+        bool deferred;
+        bool waited_known;
+        bool in_flight;
+    };
+    std::mutex mutex;
+    std::vector<Binding> bindings;
+    uint64_t bindings_total = 0;
+    std::vector<Eviction> evictions;
+    uint64_t evictions_total = 0;
+    uint64_t evictions_in_flight = 0;
+    std::atomic<bool> reported{ false };
+};
+
 struct VKState : public renderer::State {
     MemState *mem;
 
@@ -149,6 +186,10 @@ struct VKState : public renderer::State {
     bool support_rasterized_order_access = false;
     // VK_EXT_pipeline_creation_cache_control (a pipeline can be requested from the driver cache without compiling it)
     bool support_pipeline_cache_control = false;
+    bool support_device_fault = false;
+    bool support_address_binding_report = false;
+    vk::DebugUtilsMessengerEXT address_binding_messenger{};
+    DeviceLossTrace device_loss_trace;
     bool is_mesa_turnip = false;
     // Turnip Adreno 6xx fix: a draw that switches pipeline waits for the draws before it
     bool wait_on_pipeline_switch = false;
@@ -210,6 +251,7 @@ struct VKState : public renderer::State {
     void stop_gpu_request_wait_thread();
     void wait_thread_function(const MemState &mem);
     uint32_t diag_pipelines_created() const override { return pipeline_cache.pipelines_created.load(std::memory_order_relaxed); }
+    void report_device_loss(const char *where) override;
 
     // dumps the resolved device/driver/feature configuration to the log, once, from late_init
     void log_gpu_configuration(const Config &cfg);
