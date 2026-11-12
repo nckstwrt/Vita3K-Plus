@@ -218,6 +218,14 @@ struct DepthSurfaceView {
     uint32_t rgba_alias_format = 0;
 };
 
+struct StencilTextureCopy {
+    vk::Image source = nullptr;
+    vk::ComponentMapping swizzle;
+    vkutil::Image image;
+    vkutil::Buffer staging;
+    uint64_t scene_timestamp = 0;
+};
+
 struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     SceGxmDepthStencilSurface surface;
     // dimensions of the depth buffer in memory
@@ -249,6 +257,7 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     vk::ImageView stored_stencil_view = nullptr;
     bool stored_copy_current = false;
     uint32_t texture_reads = 0;
+    std::vector<StencilTextureCopy> stencil_copies;
 };
 
 // result when looking in the surface cache for a texture
@@ -384,6 +393,7 @@ private:
     bool ensure_stencil_upload_scratch(vk::DeviceSize size);
     std::optional<TextureLookupResult> retrieve_depth_as_rgba_alias(const SceGxmTexture &texture, TextureViewport *texture_viewport, DepthStencilSurfaceCacheInfo &cached_info,
         uint32_t offset_bytes, SurfaceTiling tiling, uint32_t stride_samples, uint32_t width, uint32_t height);
+    TextureLookupResult stencil_as_texture(DepthStencilSurfaceCacheInfo &info, vkutil::Image &source, const SceGxmTexture &gxm_texture, Address surface_address);
 
     // record and submit a one-off command buffer that copies the surface image into the
     // mapped memory buffer at its guest address (shared by check_for_surface and

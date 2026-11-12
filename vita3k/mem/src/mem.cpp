@@ -740,8 +740,8 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
             LOG_CRITICAL("Unhandled {} to protected-but-valid region. vaddr=0x{:X} host=0x{:X}{}",
                 write ? "write" : "read", vaddr, fault_addr,
                 g_fault_context_provider ? g_fault_context_provider() : std::string());
-        } else if (n == 8)
-            LOG_CRITICAL("Further unhandled protected-region accesses will be suppressed");
+        } else if ((n & (n - 1)) == 0)
+            LOG_CRITICAL("{} unhandled protected-region accesses so far (the first 8 are shown in full)", n + 1);
     };
 
     auto it = state.protect_tree.lower_bound(vaddr);
@@ -794,6 +794,8 @@ bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPe
     const std::lock_guard<std::mutex> lock(state.protect_mutex);
     ProtectSegmentInfo protect(size, perm);
     align_to_page(state, addr, protect.size);
+    if (protect.size == 0)
+        return true;
 
     ProtectBlockInfo block;
     block.size = size;
@@ -809,7 +811,7 @@ bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPe
             --it;
     }
 
-    while (it != state.protect_tree.end() && it->first < addr + size) {
+    while (it != state.protect_tree.end() && it->first < addr + protect.size) {
         const Address start = std::min(it->first, addr);
         protect.size = std::max(it->first + it->second.size, addr + protect.size) - start;
         addr = start;
@@ -827,7 +829,14 @@ bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPe
 
     protect_inner(state, addr, protect.size, protect.perm);
 
-    state.protect_tree.emplace(addr, std::move(protect));
+    const auto [existing, inserted] = state.protect_tree.try_emplace(addr, std::move(protect));
+    if (!inserted) {
+        ProtectSegmentInfo &info = existing->second;
+        info.size = std::max(info.size, protect.size);
+        info.blocks.merge(protect.blocks);
+        info.perm = most_restrictive_perm(info.perm, protect.perm);
+        protect_inner(state, addr, info.size, info.perm);
+    }
     return true;
 }
 

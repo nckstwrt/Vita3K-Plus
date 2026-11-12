@@ -1249,9 +1249,10 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
     const spv::Id u32 = b.makeUintType(32);
     const spv::Id uvec2 = b.makeVectorType(u32, 2);
     const spv::Id vec2 = b.makeVectorType(f32, 2);
+    const uint16_t table_entries = RenderFragUniformBlockExtended::get_table_entries(buffer_count, features.pad_buffer_address_table);
     spv::Id buffer_addresses_type = 0;
     if (buffer_count > 0) {
-        buffer_addresses_type = b.makeArrayType(uvec2, b.makeUintConstant(buffer_count), 0);
+        buffer_addresses_type = b.makeArrayType(uvec2, b.makeUintConstant(table_entries), 0);
         // we are using the standard layout, so only an 8-bytes stride
         b.addDecoration(buffer_addresses_type, spv::DecorationArrayStride, 8);
     }
@@ -1266,6 +1267,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
     int curr_field_id = 0;
 
     const uint16_t uniform_buffer_count = features.enable_memory_mapping ? buffer_count : 0;
+    const uint16_t uniform_table_entries = features.enable_memory_mapping ? table_entries : 0;
     const uint16_t uniform_texture_count = features.use_texture_viewport ? texture_count : 0;
 
     spv_params.buffer_count = uniform_buffer_count;
@@ -1301,7 +1303,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 #undef ADD_VERT_UNIFORM_MEMBER
 #define ADD_EXT_UNIFORM_MEMBER(name)                                                                                                                                                \
     spv_params.name##_id = curr_field_id;                                                                                                                                           \
-    b.addMemberDecoration(render_buf_type, curr_field_id, spv::DecorationOffset, RenderVertUniformBlockExtended::get_##name##_offset(uniform_buffer_count, uniform_texture_count)); \
+    b.addMemberDecoration(render_buf_type, curr_field_id, spv::DecorationOffset, RenderVertUniformBlockExtended::get_##name##_offset(uniform_table_entries, uniform_texture_count)); \
     b.addMemberName(render_buf_type, curr_field_id++, #name)
 
         if (uniform_buffer_count > 0) {
@@ -1360,7 +1362,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 
 #define ADD_EXT_UNIFORM_MEMBER(name)                                                                                                                                                \
     spv_params.name##_id = curr_field_id;                                                                                                                                           \
-    b.addMemberDecoration(render_buf_type, curr_field_id, spv::DecorationOffset, RenderFragUniformBlockExtended::get_##name##_offset(uniform_buffer_count, uniform_texture_count)); \
+    b.addMemberDecoration(render_buf_type, curr_field_id, spv::DecorationOffset, RenderFragUniformBlockExtended::get_##name##_offset(uniform_table_entries, uniform_texture_count)); \
     b.addMemberName(render_buf_type, curr_field_id++, #name)
 
         if (uniform_buffer_count > 0) {

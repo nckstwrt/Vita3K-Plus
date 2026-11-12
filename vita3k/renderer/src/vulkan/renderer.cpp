@@ -1269,6 +1269,9 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
 
     features.force_full_precision = cfg.force_full_precision;
 
+    // Qualcomm's driver reads the last element of a dynamically indexed uniform array wrong (AYN Thor, Adreno 740, driver 512.676)
+    features.pad_buffer_address_table = is_adreno_stock && features.enable_memory_mapping;
+
 #ifdef __ANDROID__
     if (mapping_method == MappingMethod::NativeBuffer) {
         // dynamically load the symbols
@@ -1360,8 +1363,9 @@ void VKState::log_gpu_configuration(const Config &cfg) {
     LOG_INFO("  FeatureState: use_mask_bit={} support_unknown_format={} support_rgb_attributes={} support_scaled_attribute_formats={}",
         features.use_mask_bit, features.support_unknown_format, features.support_rgb_attributes,
         features.support_scaled_attribute_formats);
-    LOG_INFO("  FeatureState: enable_memory_mapping={} use_texture_viewport={} spirv_shader={} emulate_f16_denormals={} features_mask=0x{:X}",
-        features.enable_memory_mapping, features.use_texture_viewport, features.spirv_shader, features.emulate_f16_denormals, get_features_mask());
+    LOG_INFO("  FeatureState: enable_memory_mapping={} use_texture_viewport={} spirv_shader={} emulate_f16_denormals={} pad_buffer_address_table={} features_mask=0x{:X}",
+        features.enable_memory_mapping, features.use_texture_viewport, features.spirv_shader, features.emulate_f16_denormals, features.pad_buffer_address_table,
+        get_features_mask());
     LOG_INFO("  derived: should_use_shader_interlock={} should_use_texture_barrier={} programmable_blending={} support_depth_mirror={}",
         features.should_use_shader_interlock(), features.should_use_texture_barrier(),
         features.is_programmable_blending_supported(), features.support_depth_mirror);
@@ -1718,6 +1722,7 @@ uint32_t VKState::get_features_mask() {
             bool use_gxm_clip_planes : 1;
             bool force_full_precision : 1;
             bool emulate_f16_denormals : 1;
+            bool pad_buffer_address_table : 1;
         };
         uint32_t value;
     } features_mask;
@@ -1738,6 +1743,7 @@ uint32_t VKState::get_features_mask() {
     features_mask.use_gxm_clip_planes = features.support_gxm_clip_planes;
     features_mask.force_full_precision = features.force_full_precision;
     features_mask.emulate_f16_denormals = features.emulate_f16_denormals;
+    features_mask.pad_buffer_address_table = features.pad_buffer_address_table;
 
     return features_mask.value;
 }

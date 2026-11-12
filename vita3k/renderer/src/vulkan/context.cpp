@@ -566,6 +566,8 @@ void VKContext::start_render_pass(bool create_descriptor_set) {
     // set the renderpass info ready in case we need to switch between classic and framebuffer fetch usage
     curr_renderpass_info.setClearValues(nullptr);
     last_draw_was_framebuffer_fetch = false;
+    pass_vertices = 0;
+    pass_has_fetch = false;
 
     refresh_pipeline = true;
     current_pipeline = nullptr;

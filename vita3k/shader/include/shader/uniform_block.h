@@ -66,7 +66,7 @@ template <typename T>
 struct UniformBlockExtended {
     T base_block;
 
-    uint64_t buffer_addresses[SCE_GXM_REAL_MAX_UNIFORM_BUFFER] = {};
+    uint64_t buffer_addresses[SCE_GXM_REAL_MAX_UNIFORM_BUFFER + 1] = {};
     std::pair<float, float> viewport_ratio[SCE_GXM_MAX_TEXTURE_UNITS] = {};
     std::pair<float, float> viewport_offset[SCE_GXM_MAX_TEXTURE_UNITS] = {};
     bool changed = false;
@@ -79,6 +79,10 @@ struct UniformBlockExtended {
 
         changed = true;
         buffer_count = new_buffer_count;
+    }
+
+    static constexpr uint16_t get_table_entries(uint16_t buffer_count, bool pad) {
+        return (pad && buffer_count > 0) ? static_cast<uint16_t>(buffer_count + 1) : buffer_count;
     }
 
     void set_texture_count(uint16_t new_texture_count) {
@@ -166,7 +170,7 @@ struct UniformBlockExtended {
     }
 
     static constexpr uint32_t get_max_size() {
-        return get_size(SCE_GXM_REAL_MAX_UNIFORM_BUFFER, SCE_GXM_MAX_TEXTURE_UNITS);
+        return get_size(SCE_GXM_REAL_MAX_UNIFORM_BUFFER + 1, SCE_GXM_MAX_TEXTURE_UNITS);
     }
 
     void copy_to(uint8_t *buffer) {

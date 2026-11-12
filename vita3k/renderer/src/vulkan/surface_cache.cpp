@@ -462,6 +462,11 @@ void VKSurfaceCache::destroy_surface(DepthStencilSurfaceCacheInfo &info) {
         destroy_queue.add_image(read_only.depth_view);
     }
     info.read_surfaces.clear();
+    for (auto &copy : info.stencil_copies) {
+        destroy_queue.add_image(copy.image);
+        destroy_queue.add_buffer(copy.staging);
+    }
+    info.stencil_copies.clear();
 
     destroy_queue.add(info.depth_view);
     destroy_queue.add(info.stencil_view);
@@ -547,6 +552,11 @@ void VKSurfaceCache::cleanup() {
             read_surface.stencil_view.destroy();
         }
         info.read_surfaces.clear();
+        for (auto &copy : info.stencil_copies) {
+            copy.image.destroy();
+            copy.staging.destroy();
+        }
+        info.stencil_copies.clear();
 
         if (info.depth_view) {
             state.device.destroy(info.depth_view);
@@ -2134,6 +2144,99 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
     };
 }
 
+// a Vita reads a stencil through an 8-bit texture as normalized values while a Vulkan stencil view returns the raw integers
+TextureLookupResult VKSurfaceCache::stencil_as_texture(DepthStencilSurfaceCacheInfo &info, vkutil::Image &source, const SceGxmTexture &gxm_texture, const Address surface_address) {
+    VKContext *context = reinterpret_cast<VKContext *>(state.context);
+    const SceGxmTextureFormat gxm_format = gxm::get_format(gxm_texture);
+    const vk::Format format = gxm::get_base_format(gxm_format) == SCE_GXM_TEXTURE_BASE_FORMAT_S8 ? vk::Format::eR8Snorm : vk::Format::eR8Unorm;
+    const vk::ComponentMapping swizzle = texture::translate_swizzle(gxm_format);
+
+    StencilTextureCopy *copy = nullptr;
+    for (StencilTextureCopy &candidate : info.stencil_copies) {
+        if (candidate.source == source.image && candidate.image.format == format && candidate.image.width == source.width && candidate.image.height == source.height
+            && candidate.swizzle.r == swizzle.r && candidate.swizzle.g == swizzle.g && candidate.swizzle.b == swizzle.b && candidate.swizzle.a == swizzle.a) {
+            copy = &candidate;
+            break;
+        }
+    }
+    if (!copy) {
+        StencilTextureCopy &created = info.stencil_copies.emplace_back();
+        created.source = source.image;
+        created.swizzle = swizzle;
+        created.image = vkutil::Image(source.width, source.height, format);
+        created.image.init_image(vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst, swizzle);
+        created.staging = vkutil::Buffer(static_cast<vk::DeviceSize>(source.width) * source.height);
+        created.staging.init_buffer(vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst);
+        copy = &created;
+        static uint32_t created_count = 0;
+        if (++created_count <= 32 || created_count % 1000 == 0)
+            LOG_INFO("[STENCILTEX] #{}: the stencil of depth-stencil surface 0x{:08X} ({}x{}) is read by a texture of format 0x{:08X}: copied into {} once per scene",
+                created_count, surface_address, source.width, source.height, static_cast<uint32_t>(gxm_format), vk::to_string(format));
+    }
+
+    if (copy->scene_timestamp != context->scene_timestamp) {
+        copy->scene_timestamp = context->scene_timestamp;
+        // use prerender cmd as we can't copy an image or use pipeline barriers in a render pass
+        vk::CommandBuffer cmd = context->prerender_cmd;
+        const vkutil::ImageLayout home = source.layout;
+        const vk::ImageMemoryBarrier to_copy{
+            .srcAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentWrite | vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+            .oldLayout = vkutil::get_underlying_layout(home),
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = source.image,
+            .subresourceRange = vkutil::ds_subresource_range
+        };
+        const vk::BufferMemoryBarrier staging_free{
+            .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = copy->staging.buffer,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE
+        };
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests | vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eTransfer,
+            vk::PipelineStageFlagBits::eTransfer, {}, {}, staging_free, to_copy);
+        source.layout = vkutil::ImageLayout::TransferSrc;
+
+        const vk::BufferImageCopy region{
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource = { vk::ImageAspectFlagBits::eStencil, 0, 0, 1 },
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { source.width, source.height, 1 }
+        };
+        cmd.copyImageToBuffer(source.image, vk::ImageLayout::eTransferSrcOptimal, copy->staging.buffer, region);
+        source.transition_to(cmd, home == vkutil::ImageLayout::Undefined ? vkutil::ImageLayout::DepthStencilReadOnly : home, vkutil::ds_subresource_range);
+
+        const vk::BufferMemoryBarrier staging_written{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = copy->staging.buffer,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE
+        };
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {}, {}, staging_written, {});
+        copy->image.transition_to_discard(cmd, vkutil::ImageLayout::TransferDst);
+        vk::BufferImageCopy upload = region;
+        upload.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
+        cmd.copyBufferToImage(copy->staging.buffer, copy->image.image, vk::ImageLayout::eTransferDstOptimal, upload);
+        copy->image.transition_to(cmd, vkutil::ImageLayout::SampledImage);
+    }
+
+    return TextureLookupResult{
+        copy->image.view,
+        vkutil::ImageLayout::SampledImage,
+        format
+    };
+}
+
 std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_texture(const SceGxmTexture &texture, TextureViewport *texture_viewport) {
     SceGxmTextureBaseFormat base_format = gxm::get_base_format(gxm::get_format(texture));
     bool can_be_depth = false;
@@ -2305,6 +2408,9 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
             };
         }
 
+        if (is_stencil)
+            return stencil_as_texture(cached_info, from_stored ? *cached_info.stored_copy : cached_info.texture, texture, surface_address);
+
         return TextureLookupResult{
             img_view,
             vkutil::ImageLayout::DepthStencilReadOnly,
@@ -2362,6 +2468,9 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
         img_view.view = state.device.createImageView(view_info);
         img_view.layout = vkutil::ImageLayout::SampledImage;
     }
+
+    if (is_stencil && read_only.scene_timestamp == scene_timestamp)
+        return stencil_as_texture(cached_info, read_only.depth_view, texture, surface_address);
 
     // copy the depth stencil only once per scene
     if (read_only.scene_timestamp == scene_timestamp)
@@ -2426,6 +2535,9 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
     // transition back
     source.transition_to(cmd_buffer, vkutil::ImageLayout::DepthStencilReadOnly, vkutil::ds_subresource_range);
     read_only.depth_view.transition_to(cmd_buffer, vkutil::ImageLayout::SampledImage, vkutil::ds_subresource_range);
+
+    if (is_stencil)
+        return stencil_as_texture(cached_info, read_only.depth_view, texture, surface_address);
 
     return TextureLookupResult{
         img_view.view,

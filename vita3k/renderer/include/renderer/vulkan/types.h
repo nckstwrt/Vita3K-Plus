@@ -402,6 +402,8 @@ struct VKContext : public renderer::Context {
     bool stencil_compare_mask_zeroed = false;
     bool is_first_scene_draw = false;
     uint32_t vertex_store_draws = 0;
+    uint64_t pass_vertices = 0;
+    bool pass_has_fetch = false;
     vk::Pipeline vertex_store_pipeline;
     // pipeline of the previous draw kept across render passes
     vk::Pipeline last_draw_pipeline = nullptr;

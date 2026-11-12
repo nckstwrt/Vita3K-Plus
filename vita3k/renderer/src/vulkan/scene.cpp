@@ -431,6 +431,89 @@ static void draw_bounds(const VKContext &context, int32_t &x0, int32_t &y0, int3
     y1 = std::min(sy1, vy1);
 }
 
+// On stock Adreno without raster-order access once a render pass holds 256 vertices its subpass inputs return the image from before the pass
+static constexpr uint64_t FETCH_SPLIT_MAX_PRIMITIVES = 128;
+static constexpr uint64_t FETCH_PASS_VERTEX_BUDGET = 192;
+
+static bool small_fetch_passes(const VKContext &context) {
+    return context.state.is_adreno_stock && context.state.features.direct_fragcolor && !context.state.support_rasterized_order_access;
+}
+
+static uint32_t fetch_primitive_size(const SceGxmPrimitiveType type) {
+    switch (type) {
+    case SCE_GXM_PRIMITIVE_TRIANGLES:
+    case SCE_GXM_PRIMITIVE_TRIANGLE_EDGES:
+        return 3;
+    case SCE_GXM_PRIMITIVE_LINES:
+        return 2;
+    case SCE_GXM_PRIMITIVE_POINTS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void fetch_barrier(VKContext &context) {
+    vk::ImageMemoryBarrier barrier{
+        .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+        .dstAccessMask = vk::AccessFlagBits::eInputAttachmentRead,
+        .oldLayout = vk::ImageLayout::eGeneral,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = context.current_color_base_image->image,
+        .subresourceRange = vkutil::color_subresource_range
+    };
+    std::array<vk::ImageMemoryBarrier, 2> barriers = { barrier, barrier };
+    const uint32_t barrier_count = context.current_color_raw_image ? 2 : 1;
+    if (context.current_color_raw_image)
+        barriers[1].image = context.current_color_raw_image->image;
+    context.render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
+        vk::DependencyFlagBits::eByRegion, {}, {}, vk::ArrayProxy<const vk::ImageMemoryBarrier>(barrier_count, barriers.data()));
+}
+
+static bool restart_fetch_render_pass(VKContext &context) {
+    const bool macroblock_pass = context.render_target->has_macroblock_sync && !context.ignore_macroblock && !context.macrotile_replay.active;
+    if (context.is_in_query || macroblock_pass || !context.record.color_surface.data)
+        return false;
+    context.render_cmd.endRenderPass();
+    context.curr_renderpass_info.renderPass = context.current_render_pass;
+    context.curr_renderpass_info.framebuffer = context.current_framebuffer;
+    context.render_cmd.beginRenderPass(context.curr_renderpass_info, vk::SubpassContents::eInline);
+    context.pass_vertices = 0;
+    context.pass_has_fetch = false;
+    return true;
+}
+
+static void fetch_pass_make_room(VKContext &context, const uint64_t vertices, const bool reading_draw) {
+    if ((reading_draw || context.pass_has_fetch) && context.pass_vertices != 0 && context.pass_vertices + vertices > FETCH_PASS_VERTEX_BUDGET)
+        restart_fetch_render_pass(context);
+}
+
+static void draw_reading_split(VKContext &context, const uint32_t primitive_size, const uint32_t count, const uint32_t instance_count, const bool chunked) {
+    const uint32_t primitives = count / primitive_size;
+    const uint32_t chunk_primitives = chunked ? std::max<uint32_t>(1, static_cast<uint32_t>(FETCH_PASS_VERTEX_BUDGET / primitive_size)) : 1;
+    bool first = true;
+    bool can_restart = true;
+    for (uint32_t instance = 0; instance < instance_count; instance++) {
+        for (uint32_t primitive = 0; primitive < primitives; primitive += chunk_primitives) {
+            const uint32_t unit = std::min(chunk_primitives, primitives - primitive);
+            if (!first) {
+                bool new_pass = false;
+                if (can_restart && context.pass_vertices + unit * primitive_size > FETCH_PASS_VERTEX_BUDGET) {
+                    new_pass = restart_fetch_render_pass(context);
+                    can_restart = new_pass;
+                }
+                if (!new_pass)
+                    fetch_barrier(context);
+            }
+            context.render_cmd.drawIndexed(unit * primitive_size, 1, primitive * primitive_size, 0, instance);
+            context.pass_vertices += unit * primitive_size;
+            first = false;
+        }
+    }
+}
+
 void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format,
     Ptr<void> indices, size_t count, uint32_t instance_count, uint64_t index_snapshot, MemState &mem, const Config &config) {
     // the mask bit is not emulated here, so a mask-update program would just paint writing_mask over the whole target (gl/draw.cpp skips these too)
@@ -543,24 +626,20 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         if (vk_frag_program.blending.blendEnable)
             context.state.surface_cache.mark_current_surface_blended();
     }
-    if (context.state.features.direct_fragcolor && fragment_program_gxp.is_frag_color_used()) {
+    const bool reading_draw = context.state.features.direct_fragcolor && fragment_program_gxp.is_frag_color_used();
+    const bool fetch_passes = small_fetch_passes(context);
+    const uint32_t split_size = (fetch_passes && reading_draw) ? fetch_primitive_size(type) : 0;
+    const bool split_draw = split_size != 0 && (count > split_size || instance_count > 1);
+    const bool split_chunked = split_size != 0 && static_cast<uint64_t>(count / split_size) * instance_count > FETCH_SPLIT_MAX_PRIMITIVES;
+    if (fetch_passes) {
+        uint64_t first_vertices = static_cast<uint64_t>(count) * instance_count;
+        if (split_draw)
+            first_vertices = split_chunked ? std::min<uint64_t>(count / split_size, FETCH_PASS_VERTEX_BUDGET / split_size) * split_size : split_size;
+        fetch_pass_make_room(context, first_vertices, reading_draw);
+    }
+    if (reading_draw) {
         // the fragment shader is using programmable blending with a subpass input
-        vk::ImageMemoryBarrier barrier{
-            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-            .dstAccessMask = vk::AccessFlagBits::eInputAttachmentRead,
-            .oldLayout = vk::ImageLayout::eGeneral,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = context.current_color_base_image->image,
-            .subresourceRange = vkutil::color_subresource_range
-        };
-        std::array<vk::ImageMemoryBarrier, 2> barriers = { barrier, barrier };
-        const uint32_t barrier_count = context.current_color_raw_image ? 2 : 1;
-        if (context.current_color_raw_image)
-            barriers[1].image = context.current_color_raw_image->image;
-        context.render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
-            vk::DependencyFlagBits::eByRegion, {}, {}, vk::ArrayProxy<const vk::ImageMemoryBarrier>(barrier_count, barriers.data()));
+        fetch_barrier(context);
     } else if (context.state.features.support_shader_interlock
         && (fragment_program_gxp.is_frag_color_used() != context.last_draw_was_framebuffer_fetch || depth_mirror_refresh)) {
         // restart the render pass to act as a barrier
@@ -665,8 +744,9 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     const auto &frag_render_data = context.record.fragment_program_binding->fragment_program;
 
     if (use_memory_mapping) {
-        context.curr_vert_ublock.set_buffer_count(vert_render_data->buffer_count);
-        context.curr_frag_ublock.set_buffer_count(frag_render_data->buffer_count);
+        const bool pad_table = context.state.features.pad_buffer_address_table;
+        context.curr_vert_ublock.set_buffer_count(shader::RenderVertUniformBlockExtended::get_table_entries(vert_render_data->buffer_count, pad_table));
+        context.curr_frag_ublock.set_buffer_count(shader::RenderFragUniformBlockExtended::get_table_entries(frag_render_data->buffer_count, pad_table));
     }
 
     if (context.state.features.use_texture_viewport) {
@@ -802,15 +882,28 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     }
     context.last_draw_pipeline = context.current_pipeline;
 
-    context.render_cmd.drawIndexed(count, instance_count, 0, 0, 0);
+    if (split_draw) {
+        draw_reading_split(context, split_size, static_cast<uint32_t>(count), instance_count, split_chunked);
+    } else {
+        context.render_cmd.drawIndexed(count, instance_count, 0, 0, 0);
+        context.pass_vertices += static_cast<uint64_t>(count) * instance_count;
+    }
+    if (reading_draw) {
+        context.pass_has_fetch = true;
+        if (fetch_passes)
+            LOG_INFO_ONCE("Stock Adreno driver without raster-order access: render passes that read the framebuffer are kept to {} vertices and their draws are split", FETCH_PASS_VERTEX_BUDGET);
+    }
 
     if (vertex_stores && context.vertex_store_pipeline) {
+        if (fetch_passes)
+            fetch_pass_make_room(context, static_cast<uint64_t>(count) * instance_count, false);
         const vk::Rect2D area = context.curr_renderpass_info.renderArea;
         const float grid = (area.extent.width >= 32 && area.extent.height >= 32) ? 32.0f : 1.0f;
         context.render_cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, context.vertex_store_pipeline);
         context.render_cmd.setViewport(0, vk::Viewport{ static_cast<float>(area.offset.x), static_cast<float>(area.offset.y), grid, grid, 0.0f, 1.0f });
         context.render_cmd.setScissor(0, area);
         context.render_cmd.drawIndexed(count, instance_count, 0, 0, 0);
+        context.pass_vertices += static_cast<uint64_t>(count) * instance_count;
         context.render_cmd.setViewport(0, context.viewport);
         context.render_cmd.setScissor(0, context.scissor);
         context.render_cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, context.current_pipeline);
