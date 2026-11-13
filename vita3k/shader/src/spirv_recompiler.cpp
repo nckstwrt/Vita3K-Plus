@@ -1301,8 +1301,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         ADD_VERT_UNIFORM_MEMBER(far_clip);
 
 #undef ADD_VERT_UNIFORM_MEMBER
-#define ADD_EXT_UNIFORM_MEMBER(name)                                                                                                                                                \
-    spv_params.name##_id = curr_field_id;                                                                                                                                           \
+#define ADD_EXT_UNIFORM_MEMBER(name)                                                                                                                                                 \
+    spv_params.name##_id = curr_field_id;                                                                                                                                            \
     b.addMemberDecoration(render_buf_type, curr_field_id, spv::DecorationOffset, RenderVertUniformBlockExtended::get_##name##_offset(uniform_table_entries, uniform_texture_count)); \
     b.addMemberName(render_buf_type, curr_field_id++, #name)
 
@@ -1360,8 +1360,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         // the resolution multiplier does not require a high precision
         b.addMemberDecoration(render_buf_type, FRAG_UNIFORM_res_multiplier, spv::DecorationRelaxedPrecision);
 
-#define ADD_EXT_UNIFORM_MEMBER(name)                                                                                                                                                \
-    spv_params.name##_id = curr_field_id;                                                                                                                                           \
+#define ADD_EXT_UNIFORM_MEMBER(name)                                                                                                                                                 \
+    spv_params.name##_id = curr_field_id;                                                                                                                                            \
     b.addMemberDecoration(render_buf_type, curr_field_id, spv::DecorationOffset, RenderFragUniformBlockExtended::get_##name##_offset(uniform_table_entries, uniform_texture_count)); \
     b.addMemberName(render_buf_type, curr_field_id++, #name)
 

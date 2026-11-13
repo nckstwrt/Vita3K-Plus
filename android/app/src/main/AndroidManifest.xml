@@ -71,6 +71,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <uses-permission android:name = "android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name = "android.permission.ACCESS_NETWORK_STATE" />
@@ -136,6 +137,17 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Holds a running game at oom_adj 200 instead of 700 while the app is backgrounded, so
+             lmkd's ordinary pressure kills (min_score_adj = 201) spare it. -->
+        <service
+            android:name=".GameForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps an emulated game session alive while the app is in the background" />
+        </service>
+
         <provider
             android:name=".data.VitaDocumentsProvider"
             android:authorities="${applicationId}.documents"
@@ -145,6 +157,16 @@
             <intent-filter>
                 <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
             </intent-filter>
+        </provider>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.logs"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/log_share_paths" />
         </provider>
     </application>
 

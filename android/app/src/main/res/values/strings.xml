@@ -633,6 +633,16 @@
     <string name="settings_emulator_storage_folder_desc">Change the location of the emulated system storage folder.\nIf you move to a different folder, move your existing data there manually.</string>
     <string name="settings_emulator_share_log">Share vita3k.log</string>
     <string name="settings_emulator_share_log_desc">Open Android’s share sheet for the current Vita3K log file so it can be sent to Discord or another app.</string>
+    <string name="settings_emulator_share_log_value">Send the current log to Discord or another app</string>
+    <string name="settings_emulator_share_log_failed">Could not share the log: %1$s</string>
+    <string name="settings_emulator_share_log_no_app">No app found to share the log with</string>
+    <string name="settings_emulator_save_log">Save log to Downloads</string>
+    <string name="settings_emulator_save_log_value">Copy the current log into the Downloads folder, named with the date and time</string>
+    <string name="settings_emulator_save_log_desc">Saves a copy of the current Vita3K log in the Downloads folder, named with the date and time (for example vita3k_2026-11-12_17-45-03.log), so it is easy to find and attach to a bug report.</string>
+    <string name="settings_emulator_save_log_done">Saved to Downloads as %1$s</string>
+    <string name="settings_emulator_save_log_failed">Could not save the log: %1$s</string>
+    <string name="settings_emulator_save_log_needs_storage">Vita3K+ needs storage access to save into Downloads</string>
+    <string name="settings_emulator_log_missing">There is no log file yet</string>
     <string name="settings_emulator_storage_folder_resolve_failed">Failed to resolve the selected storage folder.</string>
     <string name="settings_emulator_storage_folder_change_failed">Failed to switch the emulator storage folder.</string>
     <string name="settings_emulator_not_ready">The emulator core could not start, so the settings cannot be loaded. Check the storage folder, then restart the app.</string>

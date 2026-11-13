@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <thread>
 #include <typeinfo>
 #include <util/fork_build.h>
 #include <util/log.h>
@@ -67,6 +68,24 @@ static void rebuild_default_logger();
 
 void flush() {
     spdlog::details::registry::instance().flush_all();
+}
+
+void flush_and_wait() {
+    const auto logger = spdlog::default_logger();
+    if (!logger)
+        return;
+    for (int pass = 0; pass < 2; pass++) {
+        logger->flush();
+        if (const auto pool = spdlog::thread_pool()) {
+            for (int waited = 0; waited < 1000 && pool->queue_size() != 0; waited += 5)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+
+fs::path get_log_file_path() {
+    return s_log_file_path;
 }
 
 template <typename Mutex>

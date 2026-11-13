@@ -66,6 +66,8 @@ ExitCode init(const Root &root_paths, bool use_stdout);
 void set_level(spdlog::level::level_enum log_level);
 ExitCode add_sink(const fs::path &log_path);
 void flush();
+void flush_and_wait();
+fs::path get_log_file_path();
 void set_log_callback(std::function<void(std::string, int)> cb);
 void set_crash_context_provider(std::string (*provider)());
 

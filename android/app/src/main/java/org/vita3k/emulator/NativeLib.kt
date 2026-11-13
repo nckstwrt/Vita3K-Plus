@@ -43,6 +43,9 @@ object NativeLib {
      */
     external fun clearShaderCache(): Boolean
 
+    /** Writes out everything logged so far and returns the log file's path */
+    external fun flushLogFile(): String
+
     // --- Firmware / Info ---
     external fun getAppVersion(): String
     external fun getFirmwareInstallStateMask(): Int

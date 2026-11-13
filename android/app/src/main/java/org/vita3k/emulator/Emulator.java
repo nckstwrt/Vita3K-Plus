@@ -128,10 +128,58 @@ public class Emulator extends SDLActivity
         return mSurface != null ? mSurface.getmOverlay() : null;
     }
 
+    private static final boolean LOG_LIFECYCLE_TIMING = true;
+
+    /**
+     * CANDIDATE FIX, DEFAULT OFF - do not enable without a measurement first.
+     *
+     * On focus loss the UI thread runs SDLActivity.onWindowFocusChanged -> nativeFocusChanged(),
+     * whose first statement is SDL_LockMutex(Android_ActivityMutex). Deferring that to the next
+     * looper turn lets the callback return immediately so Android stops counting toward its 10 s
+     * input-dispatch ANR. It only helps if the mutex hold is BRIEF; against a genuine deadlock the
+     * posted runnable blocks the looper on the next turn and we ANR anyway, just later. It also
+     * makes SDL see the focus change a few ms late, which could perturb resume ordering. Flip this
+     * on only once a watchdog stack dump shows a short, repeated hold.
+     */
+    private static final boolean DEFER_FOCUS_LOSS_TO_LOOPER = false;
+
+    private void logLifecycle(String text) {
+        if (!LOG_LIFECYCLE_TIMING)
+            return;
+        try {
+            if (NativeLib.INSTANCE.isInitialized())
+                NativeLib.INSTANCE.logDiagnostics("[LIFECYCLE] " + text);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void timedLifecycle(String name, Runnable body) {
+        if (!LOG_LIFECYCLE_TIMING) {
+            body.run();
+            return;
+        }
+        final long started = SystemClock.uptimeMillis();
+        try {
+            body.run();
+        } finally {
+            final long elapsed = SystemClock.uptimeMillis() - started;
+            logLifecycle(name + " took " + elapsed + " ms");
+        }
+    }
+
+    private void superOnWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+    }
+
     @Keep
     public void setCurrentGameId(String gameId){
         runOnUiThread(() -> {
             currentGameId = gameId != null ? gameId : "";
+            if (currentGameId.isEmpty()) {
+                GameForegroundServiceController.INSTANCE.stop(this);
+            } else {
+                GameForegroundServiceController.INSTANCE.start(this, currentGameId);
+            }
             clearDirectPads("a game is starting");
             logInputDevices("launch of " + currentGameId);
             refreshControllerOverlayScope();
@@ -219,6 +267,7 @@ public class Emulator extends SDLActivity
         savedStateRegistryController.performAttach();
         savedStateRegistryController.performRestore(savedInstanceState);
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE);
+        MainLooperWatchdog.INSTANCE.start();
         prepareComposeHostTree();
         setWindowStyle(true);
         applyImmersiveMode();
@@ -244,11 +293,13 @@ public class Emulator extends SDLActivity
     @Override
     protected void onResume() {
         super.onResume();
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME);
-        refreshUiState(false);
-        refreshNativeDisplayRotation();
-        updateControllerConnectionState();
-        resumeFromBackgroundIfNeeded();
+        timedLifecycle("onResume", () -> {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME);
+            refreshUiState(false);
+            refreshNativeDisplayRotation();
+            updateControllerConnectionState();
+            resumeFromBackgroundIfNeeded();
+        });
     }
 
     @Override
@@ -260,11 +311,13 @@ public class Emulator extends SDLActivity
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        try {
-            if (NativeLib.INSTANCE.isInitialized())
-                NativeLib.INSTANCE.onTrimMemory(level);
-        } catch (Throwable ignored) {
-        }
+        timedLifecycle("onTrimMemory(" + level + ")", () -> {
+            try {
+                if (NativeLib.INSTANCE.isInitialized())
+                    NativeLib.INSTANCE.onTrimMemory(level);
+            } catch (Throwable ignored) {
+            }
+        });
     }
 
     @Override
@@ -285,20 +338,33 @@ public class Emulator extends SDLActivity
 
     @Override
     protected void onPause() {
-        clearDirectPads("the app paused");
-        suspendForBackgroundIfNeeded();
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE);
+        timedLifecycle("onPause", () -> {
+            clearDirectPads("the app paused");
+            suspendForBackgroundIfNeeded();
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE);
+            superOnPause();
+        });
+    }
+
+    private void superOnPause() {
         super.onPause();
     }
 
     @Override
     protected void onStop() {
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP);
+        timedLifecycle("onStop", () -> {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP);
+            superOnStop();
+        });
+    }
+
+    private void superOnStop() {
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
+        GameForegroundServiceController.INSTANCE.stop(this);
         if (inputManager != null) {
             inputManager.unregisterInputDeviceListener(this);
         }
@@ -323,13 +389,24 @@ public class Emulator extends SDLActivity
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
-        super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) {
-            refreshUiState(false);
-            focusGameSurface();
-        } else {
-            clearDirectPads("the game window lost focus");
+        if (!hasFocus && DEFER_FOCUS_LOSS_TO_LOOPER) {
+            logLifecycle("onWindowFocusChanged(false) deferred to the next looper turn (candidate fix is ON)");
+            getWindow().getDecorView().post(() -> timedLifecycle("onWindowFocusChanged(false) deferred", () -> {
+                superOnWindowFocusChanged(false);
+                clearDirectPads("the game window lost focus");
+            }));
+            return;
         }
+
+        timedLifecycle("onWindowFocusChanged(" + hasFocus + ")", () -> {
+            superOnWindowFocusChanged(hasFocus);
+            if (hasFocus) {
+                refreshUiState(false);
+                focusGameSurface();
+            } else {
+                clearDirectPads("the game window lost focus");
+            }
+        });
     }
 
     @Override

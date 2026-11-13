@@ -144,6 +144,8 @@ internal fun rememberSettingsSearchEntries(
             add(entry(SettingsCategory.Emulator, R.string.settings_emulator_storage_folder, R.string.settings_emulator_storage_folder_desc, scope = SettingsScope.Global, keywords = "storage folder path data directory"))
             add(entry(SettingsCategory.Emulator, R.string.settings_emulator_show_compile_shaders, R.string.settings_emulator_show_compile_shaders_desc, scope = SettingsScope.Global))
             add(entry(SettingsCategory.Emulator, R.string.settings_emulator_check_updates, R.string.settings_emulator_check_updates_desc, scope = SettingsScope.Global))
+            add(entry(SettingsCategory.Emulator, R.string.settings_emulator_share_log, R.string.settings_emulator_share_log_desc, scope = SettingsScope.Global, keywords = "log share send discord bug report"))
+            add(entry(SettingsCategory.Emulator, R.string.settings_emulator_save_log, R.string.settings_emulator_save_log_desc, scope = SettingsScope.Global, keywords = "log save copy export download downloads bug report"))
             add(entry(SettingsCategory.Emulator, R.string.settings_emulator_archive_log, R.string.settings_emulator_archive_log_desc, scope = SettingsScope.Global))
             add(entry(SettingsCategory.Emulator, R.string.settings_emulator_log_compat_warn, R.string.settings_emulator_log_compat_warn_desc, scope = SettingsScope.Global))
             add(entry(SettingsCategory.Emulator, R.string.settings_emulator_log_level, R.string.settings_emulator_log_level_desc, scope = SettingsScope.Global, keywords = "logging trace debug info warning error critical off"))

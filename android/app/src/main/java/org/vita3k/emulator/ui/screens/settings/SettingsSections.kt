@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -38,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.vita3k.emulator.LogExport
 import org.vita3k.emulator.NativeLib
 import org.vita3k.emulator.R
 import org.vita3k.emulator.ConnectedGamepad
@@ -49,6 +51,9 @@ import org.vita3k.emulator.data.FirmwareLinks
 import org.vita3k.emulator.data.UiLanguages
 import org.vita3k.emulator.overlay.OverlayConfig
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private data class ImeLangEntry(val nameResId: Int, val flag: Long)
 
@@ -1698,6 +1703,70 @@ private fun EmulatorSettingsSection(
                 help = SettingsHelpEntry(
                     title = updateModeTitle,
                     body = stringResource(R.string.settings_emulator_check_updates_desc),
+                    scope = SettingsScope.Global
+                ),
+                onShowHelp = onShowHelp
+            )
+            val logContext = LocalContext.current
+            val logScope = rememberCoroutineScope()
+            var logBusy by remember { mutableStateOf(false) }
+            val shareLogTitle = stringResource(R.string.settings_emulator_share_log)
+            val saveLogTitle = stringResource(R.string.settings_emulator_save_log)
+            val noLog = stringResource(R.string.settings_emulator_log_missing)
+            SettingsActionRow(
+                title = shareLogTitle,
+                value = stringResource(R.string.settings_emulator_share_log_value),
+                enabled = !logBusy,
+                onClick = {
+                    logBusy = true
+                    logScope.launch {
+                        val shared = withContext(Dispatchers.IO) { runCatching { LogExport.shareIntent(logContext, shareLogTitle) } }
+                        logBusy = false
+                        shared.onSuccess { intent ->
+                            try {
+                                logContext.startActivity(intent)
+                            } catch (e: ActivityNotFoundException) {
+                                Toast.makeText(logContext, R.string.settings_emulator_share_log_no_app, Toast.LENGTH_LONG).show()
+                            }
+                        }.onFailure { error ->
+                            val message = if (error is LogExport.NoLogException) noLog
+                            else logContext.getString(R.string.settings_emulator_share_log_failed, error.message ?: error.javaClass.simpleName)
+                            Toast.makeText(logContext, message, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
+                help = SettingsHelpEntry(
+                    title = shareLogTitle,
+                    body = stringResource(R.string.settings_emulator_share_log_desc),
+                    scope = SettingsScope.Global
+                ),
+                onShowHelp = onShowHelp
+            )
+            SettingsActionRow(
+                title = saveLogTitle,
+                value = stringResource(R.string.settings_emulator_save_log_value),
+                enabled = !logBusy,
+                onClick = {
+                    logBusy = true
+                    logScope.launch {
+                        val saved = withContext(Dispatchers.IO) { runCatching { LogExport.saveToDownloads(logContext) } }
+                        logBusy = false
+                        val message = saved.fold(
+                            onSuccess = { name -> logContext.getString(R.string.settings_emulator_save_log_done, name) },
+                            onFailure = { error ->
+                                when (error) {
+                                    is LogExport.NoLogException -> noLog
+                                    is LogExport.NoStorageAccessException -> logContext.getString(R.string.settings_emulator_save_log_needs_storage)
+                                    else -> logContext.getString(R.string.settings_emulator_save_log_failed, error.message ?: error.javaClass.simpleName)
+                                }
+                            }
+                        )
+                        Toast.makeText(logContext, message, Toast.LENGTH_LONG).show()
+                    }
+                },
+                help = SettingsHelpEntry(
+                    title = saveLogTitle,
+                    body = stringResource(R.string.settings_emulator_save_log_desc),
                     scope = SettingsScope.Global
                 ),
                 onShowHelp = onShowHelp

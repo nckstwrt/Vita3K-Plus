@@ -294,6 +294,13 @@ Java_org_vita3k_emulator_NativeLib_getAppVersion(JNIEnv *env, jclass) {
 }
 
 JNIEXPORT jstring JNICALL
+Java_org_vita3k_emulator_NativeLib_flushLogFile(JNIEnv *env, jclass) {
+    logging::flush_and_wait();
+    const fs::path path = logging::get_log_file_path();
+    return env->NewStringUTF(path.empty() ? "" : path.generic_string().c_str());
+}
+
+JNIEXPORT jstring JNICALL
 Java_org_vita3k_emulator_NativeLib_getCompatibilityDatabaseVersion(JNIEnv *env, jclass) {
     auto *emuenv = get_emuenv();
     if (!emuenv)
