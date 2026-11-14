@@ -179,14 +179,11 @@ enum struct BufferType {
 };
 
 struct TrappedBuffer {
-    uint32_t size;
+    uint32_t size = 0;
     // used by the index buffer to keep the max index
-    uint32_t extra;
+    uint32_t extra = ~0u;
     // no need for it to be atomic
     bool dirty = false;
-    uint8_t *mapped_location;
-
-    TrappedBuffer() {}
 };
 
 // structure to track which buffer were trapped and if they have been modified
@@ -200,6 +197,7 @@ struct BufferTrapping {
 
     BufferTrapping(VKState &state);
     TrappedBuffer *access_buffer(Address addr, uint32_t size, MemState &mem, bool always_trap = false, bool cover_everything = false);
+    TrappedBuffer *copy_untrapped(Address addr, uint32_t size, MemState &mem);
     void remove_range(Address start, Address end);
 };
 

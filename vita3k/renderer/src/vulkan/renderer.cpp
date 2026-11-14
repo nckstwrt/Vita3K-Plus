@@ -46,6 +46,7 @@
 #include <overlay/display_manager.h>
 
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <unordered_set>
 
@@ -2762,8 +2763,91 @@ void VKState::set_turbo_mode(bool set) {
 }
 #endif
 
+namespace {
+struct MirrorCopy {
+    uint32_t copied = 0;
+    uint32_t spare = 0;
+    uint32_t touched = 0;
+    std::array<std::pair<Address, uint32_t>, 4> mappings{};
+};
+
+uint64_t mirror_crossings = 0;
+std::unordered_set<Address> mirror_crossing_addresses;
+} // namespace
+
+// a buffer can run past the end of the mapping it starts in
+static MirrorCopy copy_to_mirrors(VKState &state, MemState &mem, const Address addr, const uint32_t size) {
+    MirrorCopy copy;
+    const uint64_t end = static_cast<uint64_t>(addr) + size;
+    auto it = state.mapped_memories.lower_bound(addr);
+    if (it == state.mapped_memories.end() || static_cast<uint64_t>(it->first) + it->second.size <= addr) {
+        if (it == state.mapped_memories.begin())
+            return copy;
+        --it;
+    }
+    for (;; --it) {
+        const uint64_t start = it->first;
+        if (start >= end)
+            break;
+        const uint64_t mapping_end = start + it->second.size;
+        if (copy.touched < copy.mappings.size())
+            copy.mappings[copy.touched] = { it->first, it->second.size };
+        copy.touched++;
+        const vkutil::Buffer *buffer = std::get_if<vkutil::Buffer>(&it->second.buffer_impl);
+        if (buffer && buffer->mapped_data) {
+            uint8_t *mirror = static_cast<uint8_t *>(buffer->mapped_data);
+            const uint64_t from = std::max<uint64_t>(addr, start);
+            const uint64_t to = std::min(end, mapping_end);
+            memcpy(mirror + (from - start), Ptr<const uint8_t>(static_cast<Address>(from)).get(mem), static_cast<size_t>(to - from));
+            copy.copied += static_cast<uint32_t>(to - from);
+            const uint64_t spare_end = std::min<uint64_t>(end, start + buffer->size);
+            for (uint64_t at = mapping_end; at < spare_end && is_valid_addr(mem, static_cast<Address>(at));) {
+                const uint64_t page_end = std::min<uint64_t>(spare_end, (at | (KiB(4) - 1)) + 1);
+                memcpy(mirror + (at - start), Ptr<const uint8_t>(static_cast<Address>(at)).get(mem), static_cast<size_t>(page_end - at));
+                copy.spare += static_cast<uint32_t>(page_end - at);
+                at = page_end;
+            }
+        }
+        if (it == state.mapped_memories.begin())
+            break;
+    }
+    return copy;
+}
+
+static bool inside_one_mapping(const VKState &state, const Address addr, const uint32_t size) {
+    const auto mapping = state.mapped_memories.lower_bound(addr);
+    return mapping != state.mapped_memories.end() && static_cast<uint64_t>(addr) + size <= static_cast<uint64_t>(mapping->first) + mapping->second.size;
+}
+
+static void copy_buffer_to_mirrors(VKState &state, MemState &mem, const Address addr, const uint32_t size) {
+    const MirrorCopy copy = copy_to_mirrors(state, mem, addr, size);
+    if (size == 0 || (copy.touched == 1 && copy.copied == size))
+        return;
+    mirror_crossings++;
+    const bool new_address = mirror_crossing_addresses.size() < 4096 && mirror_crossing_addresses.insert(addr).second;
+    if (!(new_address && mirror_crossing_addresses.size() <= 64) && (mirror_crossings & (mirror_crossings - 1)) != 0)
+        return;
+    std::string mappings;
+    for (uint32_t i = 0; i < std::min<uint32_t>(copy.touched, static_cast<uint32_t>(copy.mappings.size())); i++)
+        mappings += fmt::format("{}0x{:08X}-0x{:08X}", i ? ", " : "", copy.mappings[i].first, static_cast<uint64_t>(copy.mappings[i].first) + copy.mappings[i].second);
+    if (copy.touched > copy.mappings.size())
+        mappings += ", ...";
+    if (copy.copied < size)
+        LOG_WARN("Double Buffer: buffer 0x{:08X} ({} bytes) is partly outside the mapped memory (mappings: {}): {} bytes copied, {} into a spare, {} in no mapping (crossing #{}, {} buffer addresses so far)",
+            addr, size, mappings.empty() ? "none" : mappings, copy.copied, copy.spare, size - copy.copied, mirror_crossings, mirror_crossing_addresses.size());
+    else
+        LOG_INFO("Double Buffer: buffer 0x{:08X} ({} bytes) spans mappings {}: {} bytes copied, {} into a spare (crossing #{}, {} buffer addresses so far)",
+            addr, size, mappings, copy.copied, copy.spare, mirror_crossings, mirror_crossing_addresses.size());
+}
+
 BufferTrapping::BufferTrapping(VKState &state)
     : state(state) {}
+
+TrappedBuffer *BufferTrapping::copy_untrapped(Address addr, uint32_t size, MemState &mem) {
+    temp_buffer = TrappedBuffer{ .size = size };
+    copy_buffer_to_mirrors(state, mem, addr, size);
+    return &temp_buffer;
+}
 
 TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemState &mem, bool always_trap, bool cover_everything) {
     const bool is_buffer_small = (size < 3 * KiB(4));
@@ -2773,23 +2857,14 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
         cover_everything = true;
     } else if (is_buffer_small) {
         // not big enough to apply buffer trapping
-        auto mem_it = state.mapped_memories.lower_bound(addr);
-        if (mem_it == state.mapped_memories.end() || mem_it->first + mem_it->second.size < addr + size) {
-            LOG_ERROR("Buffer at address {} is not completely mapped", log_hex(addr));
-            return &temp_buffer;
-        }
-
-        temp_buffer.size = size;
-        temp_buffer.mapped_location = reinterpret_cast<uint8_t *>(std::get<vkutil::Buffer>(mem_it->second.buffer_impl).mapped_data);
-        temp_buffer.mapped_location += addr - mem_it->first;
-        temp_buffer.extra = ~0;
-
-        memcpy(temp_buffer.mapped_location, Ptr<void>(addr).get(mem), size);
-        return &temp_buffer;
+        return copy_untrapped(addr, size, mem);
     }
 
+    // only a buffer inside one mapping is trapped (unmapping that mapping drops the protection before the record)
+    if (!inside_one_mapping(state, addr, size))
+        return copy_untrapped(addr, size, mem);
+
     auto it = trapped_buffers.find(addr);
-    bool is_new = false;
     if (it != trapped_buffers.end()) {
         // must check if everything match
         TrappedBuffer &buffer = it->second;
@@ -2798,7 +2873,6 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
             return &it->second;
     } else {
         it = trapped_buffers.emplace(std::piecewise_construct, std::forward_as_tuple(addr), std::forward_as_tuple()).first;
-        is_new = true;
     }
 
     {
@@ -2816,18 +2890,6 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
     it->second.dirty = false;
     it->second.extra = ~0;
 
-    if (is_new) {
-        // we must find the matching mapped buffer
-        auto mem_it = state.mapped_memories.lower_bound(addr);
-        if (mem_it == state.mapped_memories.end() || mem_it->first + mem_it->second.size < addr + size) {
-            LOG_ERROR("Buffer at address {} is not completely mapped", log_hex(addr));
-            return &it->second;
-        }
-
-        it->second.mapped_location = reinterpret_cast<uint8_t *>(std::get<vkutil::Buffer>(mem_it->second.buffer_impl).mapped_data);
-        it->second.mapped_location += addr - mem_it->first;
-    }
-
     Address aligned_addr;
     uint32_t aligned_size;
     if (cover_everything) {
@@ -2843,7 +2905,7 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
     });
 
     // copy back the data as it was non-existent or dirty
-    memcpy(it->second.mapped_location, Ptr<void>(addr).get(mem), size);
+    copy_buffer_to_mirrors(state, mem, addr, size);
 
     return &it->second;
 }
