@@ -42,7 +42,7 @@ public:
 
 Q_SIGNALS:
     void progress(float pct);
-    void finished(bool success);
+    void finished(bool success, const QString &failure);
 
 public Q_SLOTS:
     void run();

@@ -58,6 +58,7 @@
 #include "patch/patch.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <memory>
 #include <numeric>
@@ -111,54 +112,56 @@ static bool is_safe_archive_path(std::string_view relative) {
     return true;
 }
 
-static bool is_nonpdrm(EmuEnvState &emuenv, const fs::path &output_path) {
+static bool is_nonpdrm(EmuEnvState &emuenv, const fs::path &output_path, std::string *failure = nullptr) {
     const auto app_license_path{ emuenv.vita_fs_path / "ux0/license" / emuenv.app_info.app_title_id / fmt::format("{}.rif", emuenv.app_info.app_content_id) };
     const auto is_patch_found_app_license = (emuenv.app_info.app_category == "gp") && fs::exists(app_license_path);
     if (fs::exists(output_path / "sce_sys/package/work.bin") || is_patch_found_app_license) {
         fs::path licpath = is_patch_found_app_license ? app_license_path : output_path / "sce_sys/package/work.bin";
         LOG_INFO("Decrypt layer: {}", output_path);
-        if (!decrypt_install_nonpdrm(emuenv, licpath, output_path)) {
+        if (!decrypt_install_nonpdrm(emuenv, licpath, output_path, failure)) {
             LOG_ERROR("NoNpDrm installation failed, deleting data!");
-            fs::remove_all(output_path);
+            boost::system::error_code ec;
+            fs::remove_all(output_path, ec);
             return false;
         }
         return true;
     }
 
+    if (failure)
+        *failure = fmt::format("{} could not be decrypted: no licence was found (its sce_sys/package folder has no work.bin, and no licence for {} is installed).",
+            emuenv.app_info.app_title, emuenv.app_info.app_title_id);
     return false;
 }
 
-static bool set_content_path(EmuEnvState &emuenv, const bool is_theme, fs::path &dest_path) {
+static bool set_content_path(EmuEnvState &emuenv, const bool is_theme, fs::path &dest_path, std::string *failure = nullptr) {
+    const auto reject = [&](std::string reason) {
+        LOG_ERROR("Rejecting content: {}", reason);
+        if (failure)
+            *failure = std::move(reason);
+        return false;
+    };
     // these ids name folders a reinstall removes so an empty or path-like id must never reach them
     const bool is_theme_content = emuenv.app_info.app_category == "ac" && is_theme;
-    if (!is_theme_content && !sfo::is_safe_folder_name(emuenv.app_info.app_title_id)) {
-        LOG_ERROR("Rejecting content with an unusable title id '{}'", emuenv.app_info.app_title_id);
-        return false;
-    }
+    if (!is_theme_content && !sfo::is_safe_folder_name(emuenv.app_info.app_title_id))
+        return reject(fmt::format("{}: its title ID '{}' cannot be used as a folder name.", emuenv.app_info.app_title, emuenv.app_info.app_title_id));
     const auto app_path = dest_path / "app" / emuenv.app_info.app_title_id;
 
     if (emuenv.app_info.app_category == "ac") {
         if (is_theme) {
-            if (!sfo::is_safe_folder_name(emuenv.app_info.app_content_id)) {
-                LOG_ERROR("Rejecting a theme with an unusable content id '{}'", emuenv.app_info.app_content_id);
-                return false;
-            }
+            if (!sfo::is_safe_folder_name(emuenv.app_info.app_content_id))
+                return reject(fmt::format("{}: the theme's content ID '{}' cannot be used as a folder name.", emuenv.app_info.app_title, emuenv.app_info.app_content_id));
             dest_path /= fs::path("theme") / emuenv.app_info.app_content_id;
             emuenv.app_info.app_title += " (Theme)";
         } else {
-            if (emuenv.app_info.app_content_id.size() <= 20 || !sfo::is_safe_folder_name(emuenv.app_info.app_content_id.substr(20))) {
-                LOG_ERROR("Rejecting DLC with an unusable content id '{}'", emuenv.app_info.app_content_id);
-                return false;
-            }
+            if (emuenv.app_info.app_content_id.size() <= 20 || !sfo::is_safe_folder_name(emuenv.app_info.app_content_id.substr(20)))
+                return reject(fmt::format("{}: the DLC's content ID '{}' cannot be used as a folder name.", emuenv.app_info.app_title, emuenv.app_info.app_content_id));
             emuenv.app_info.app_content_id = emuenv.app_info.app_content_id.substr(20);
             dest_path /= fs::path("addcont") / emuenv.app_info.app_title_id / emuenv.app_info.app_content_id;
             emuenv.app_info.app_title += " (DLC)";
         }
     } else if (emuenv.app_info.app_category.contains("gp")) {
-        if (!fs::exists(app_path) || fs::is_empty(app_path)) {
-            LOG_ERROR("Install app before patch");
-            return false;
-        }
+        if (!fs::exists(app_path) || fs::is_empty(app_path))
+            return reject(fmt::format("{} (Patch): install the game itself ({}) before this update.", emuenv.app_info.app_title, emuenv.app_info.app_title_id));
         dest_path /= fs::path("patch") / emuenv.app_info.app_title_id;
         emuenv.app_info.app_title += " (Patch)";
     } else {
@@ -198,12 +201,57 @@ static void set_theme_name(EmuEnvState &emuenv, const vfs::FileBuffer &buffer, c
     }
 }
 
-static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, const std::string &content_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback) {
+static std::string describe_unpack_failure(const std::string &title, const InstallStorage &storage, const mz_zip_error error, const int io_errno,
+    const std::string &entry, const fs::path &file_output, const uint64_t still_needed) {
+    switch (error) {
+    case MZ_ZIP_NO_ERROR:
+    case MZ_ZIP_DECOMPRESSION_FAILED:
+    case MZ_ZIP_UNEXPECTED_DECOMPRESSED_SIZE:
+    case MZ_ZIP_CRC_CHECK_FAILED:
+    case MZ_ZIP_INVALID_HEADER_OR_CORRUPTED: {
+        const char *what = (error == MZ_ZIP_NO_ERROR)        ? "its compressed data is invalid"
+            : (error == MZ_ZIP_INVALID_HEADER_OR_CORRUPTED)  ? "its header is damaged"
+            : (error == MZ_ZIP_UNEXPECTED_DECOMPRESSED_SIZE) ? "it unpacked to the wrong size"
+                                                             : "the unpacked data does not match the archive's checksum";
+        return fmt::format("The archive is damaged: {} could not be unpacked ({}), so {} was not installed. Download the archive again, or test it on a PC with 7-Zip (Test archive).",
+            entry, what, title);
+    }
+    case MZ_ZIP_FILE_READ_FAILED:
+    case MZ_ZIP_FILE_SEEK_FAILED:
+        return fmt::format("Reading the archive failed at {}{}, so {} was not installed. The archive may be incomplete, or the storage it is on may have a problem.",
+            entry, errno_suffix(io_errno), title);
+    case MZ_ZIP_UNSUPPORTED_METHOD:
+    case MZ_ZIP_UNSUPPORTED_ENCRYPTION:
+    case MZ_ZIP_UNSUPPORTED_FEATURE:
+        return fmt::format("{} uses a zip feature the installer cannot unpack ({}), so {} was not installed. Make the archive again as a plain zip (Deflate or Store, no password).",
+            entry, mz_zip_get_error_string(error), title);
+    case MZ_ZIP_WRITE_CALLBACK_FAILED:
+    case MZ_ZIP_FILE_OPEN_FAILED:
+    case MZ_ZIP_FILE_CREATE_FAILED:
+    case MZ_ZIP_FILE_WRITE_FAILED:
+    case MZ_ZIP_FILE_CLOSE_FAILED:
+        if (storage_ran_out(io_errno, storage.folder, still_needed))
+            return not_enough_storage_message(title, storage);
+        return fmt::format("{}: could not write {}{}.", title, fs_utils::path_to_utf8(file_output), errno_suffix(io_errno));
+    case MZ_ZIP_ALLOC_FAILED:
+        return fmt::format("{}: ran out of memory while unpacking {}.", title, entry);
+    default:
+        return fmt::format("{}: unpacking {} failed ({}).", title, entry, mz_zip_get_error_string(error));
+    }
+}
+
+static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, const std::string &content_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback, std::string &failure) {
     std::string sfo_path = "sce_sys/param.sfo";
     std::string theme_path = "theme.xml";
     vfs::FileBuffer buffer, theme;
+    const std::string content_name = content_path.empty() ? "<archive root>" : content_path;
+    const auto fail = [&](std::string reason) {
+        LOG_ERROR("Install of archive content '{}' failed: {}", content_name, reason);
+        failure = std::move(reason);
+        return false;
+    };
 
-    LOG_INFO("Installing archive content '{}'", content_path.empty() ? "<archive root>" : content_path);
+    LOG_INFO("Installing archive content '{}'", content_name);
 
     const auto is_theme = mz_zip_reader_extract_file_to_callback(zip.get(), (content_path + theme_path).c_str(), &write_to_buffer, &theme, 0);
     const std::string theme_root_name = fallback_theme_root_name(content_path);
@@ -214,33 +262,53 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
         LOG_INFO("param.sfo read ({} bytes)", buffer.size());
         if (!sfo::get_param_info(emuenv.app_info, buffer, emuenv.cfg.sys_lang)) {
             LOG_ERROR("Rejecting content '{}': param.sfo failed to parse ({} bytes)", content_path, buffer.size());
-            return false;
+            return fail(fmt::format("{}{} in the archive is damaged, so that content could not be installed.", content_path, sfo_path));
         }
-        if (!set_content_path(emuenv, is_theme, output_path))
+        if (!set_content_path(emuenv, is_theme, output_path, &failure))
             return false;
     } else if (is_theme) {
         set_theme_name(emuenv, theme, theme_root_name);
         output_path /= fs::path("theme") / emuenv.app_info.app_content_id;
     } else {
         LOG_CRITICAL("miniz error: {} extracting file: {}", miniz_get_error(zip), sfo_path);
-        return false;
+        return fail(fmt::format("{}{} could not be read from the archive (it may be damaged).", content_path, sfo_path));
     }
 
-    LOG_INFO("Content {} [{}] installs to {}", emuenv.app_info.app_title, emuenv.app_info.app_title_id, output_path);
+    const std::string title = emuenv.app_info.app_title;
+    LOG_INFO("Content {} [{}] installs to {}", title, emuenv.app_info.app_title_id, output_path);
 
-    // every destination is checked before a previous install is removed or anything is written
+    InstallStorage storage{ emuenv.vita_fs_path };
+    bool has_package_folder = false;
+    bool has_work_bin = false;
     for (mz_uint i = 0, count = mz_zip_reader_get_num_files(zip.get()); i < count; i++) {
         mz_zip_archive_file_stat file_stat;
         if (!mz_zip_reader_file_stat(zip.get(), i, &file_stat))
             continue;
         const std::string_view entry_name = file_stat.m_filename;
-        if (entry_name.starts_with(content_path) && !is_safe_archive_path(entry_name.substr(content_path.size()))) {
+        if (!entry_name.starts_with(content_path))
+            continue;
+        const std::string_view relative = entry_name.substr(content_path.size());
+        if (!is_safe_archive_path(relative)) {
             LOG_ERROR("Rejecting content '{}': archive entry '{}' would extract outside its folder", content_path, entry_name);
-            return false;
+            return fail(fmt::format("The archive is damaged or unsafe: {} would be written outside the folder of {}.", entry_name, title));
         }
+        storage.unpacked += file_stat.m_uncomp_size;
+        has_package_folder |= relative.starts_with("sce_sys/package/");
+        has_work_bin |= relative == "sce_sys/package/work.bin";
+    }
+    {
+        boost::system::error_code license_ec;
+        const auto app_license_path{ emuenv.vita_fs_path / "ux0/license" / emuenv.app_info.app_title_id / fmt::format("{}.rif", emuenv.app_info.app_content_id) };
+        const bool patch_with_license = emuenv.app_info.app_category == "gp" && fs::exists(app_license_path, license_ec);
+        storage.decrypts = has_package_folder && emuenv.app_info.app_title_id.starts_with("PCS") && (has_work_bin || patch_with_license);
     }
 
-    const auto created = fs::create_directories(output_path);
+    boost::system::error_code ec;
+    const auto created = fs::create_directories(output_path, ec);
+    if (ec) {
+        return fail(storage_ran_out(storage_errno(ec), output_path, 0) ? not_enough_storage_message(title, storage)
+                                                                       : fmt::format("{}: could not create the folder {} ({}).", title, fs_utils::path_to_utf8(output_path), ec.message()));
+    }
     if (!created) {
         if (reinstall_callback) {
             if (!reinstall_callback(emuenv.app_info.app_title, emuenv.app_info.app_title_id)) {
@@ -250,9 +318,17 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
         }
         const auto remove_start = std::chrono::steady_clock::now();
         LOG_INFO("Removing previous install at {} before reinstall...", output_path);
-        fs::remove_all(output_path);
+        fs::remove_all(output_path, ec);
+        if (ec)
+            return fail(fmt::format("{}: the previous install at {} could not be removed ({}).", title, fs_utils::path_to_utf8(output_path), ec.message()));
         LOG_INFO("Previous install removed in {} ms", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - remove_start).count());
     }
+
+    FailedInstallCleanup cleanup{ { output_path, fs_utils::path_concat(output_path, "_dec") } };
+    storage.free_at_start = available_storage(output_path);
+    LOG_INFO("{} unpacks to {}{}; {} free in {}", title, format_storage_size(storage.unpacked),
+        storage.decrypts ? fmt::format(", then is decrypted into a second copy (about {} needed while installing)", format_storage_size(storage.unpacked * 2)) : std::string(),
+        storage.free_at_start ? format_storage_size(*storage.free_at_start) : std::string("unknown"), emuenv.vita_fs_path);
 
     float file_progress = 0;
     float decrypt_progress = 0;
@@ -276,37 +352,56 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
 
             std::string replace_filename = m_filename.substr(content_path.size());
             const fs::path file_output = (output_path / fs_utils::utf8_to_path(replace_filename)).generic_path();
-            if (mz_zip_reader_is_file_a_directory(zip.get(), i)) {
-                fs::create_directories(file_output);
-            } else {
-                fs::create_directories(file_output.parent_path());
+            const bool entry_is_folder = mz_zip_reader_is_file_a_directory(zip.get(), i);
+            const fs::path folder = entry_is_folder ? file_output : file_output.parent_path();
+            fs::create_directories(folder, ec);
+            if (ec) {
+                LOG_ERROR("Could not create {}: {}", folder, ec.message());
+                return fail(storage_ran_out(storage_errno(ec), output_path, 0) ? not_enough_storage_message(title, storage)
+                                                                               : fmt::format("{}: could not create the folder {} ({}).", title, fs_utils::path_to_utf8(folder), ec.message()));
+            }
+            if (!entry_is_folder) {
                 LOG_INFO("Extracting {}", file_output);
+                // miniz keeps its last error across calls (the theme.xml probe above leaves "file not found") and sets none when inflating fails
+                mz_zip_clear_last_error(zip.get());
+                errno = 0;
                 if (!mz_zip_reader_extract_to_file(zip.get(), i, fs_utils::path_to_utf8(file_output).c_str(), 0)) {
-                    LOG_ERROR("Failed to extract {}: {}", file_output, miniz_get_error(zip));
-                    return false;
+                    const int io_errno = errno;
+                    const mz_zip_error error = mz_zip_peek_last_error(zip.get());
+                    boost::system::error_code size_ec;
+                    const uint64_t written = fs::exists(file_output, size_ec) ? fs::file_size(file_output, size_ec) : 0;
+                    const uint64_t still_needed = file_stat.m_uncomp_size > written ? file_stat.m_uncomp_size - written : 0;
+                    const std::optional<uint64_t> free_now = available_storage(output_path);
+                    LOG_ERROR("Failed to extract {}: {} (miniz error {}, errno {}{}, {} of {} bytes written, {} free)", file_output,
+                        error == MZ_ZIP_NO_ERROR ? "inflating its data failed" : mz_zip_get_error_string(error), static_cast<int>(error), io_errno, errno_suffix(io_errno),
+                        written, file_stat.m_uncomp_size, free_now ? format_storage_size(*free_now) : std::string("unknown"));
+                    return fail(describe_unpack_failure(title, storage, error, io_errno, m_filename, file_output, still_needed));
                 }
             }
         }
     }
 
-    if (fs::exists(output_path / "sce_sys/package/") && emuenv.app_info.app_title_id.starts_with("PCS")) {
+    if (fs::exists(output_path / "sce_sys/package/", ec) && emuenv.app_info.app_title_id.starts_with("PCS")) {
         update_progress();
-        if (is_nonpdrm(emuenv, output_path))
-            decrypt_progress = 100.f;
-        else
-            return false;
+        if (!is_nonpdrm(emuenv, output_path, &failure))
+            return fail(failure.empty() ? fmt::format("{}: decrypting it failed.", title) : failure);
+        decrypt_progress = 100.f;
     }
-    if (!copy_path(output_path, emuenv.vita_fs_path, emuenv.app_info.app_title_id, emuenv.app_info.app_category))
-        return false;
+    if (!copy_path(output_path, emuenv.vita_fs_path, emuenv.app_info.app_title_id, emuenv.app_info.app_category)) {
+        const std::optional<uint64_t> free_now = available_storage(emuenv.vita_fs_path);
+        const bool full = free_now && *free_now < INSTALL_STORAGE_FLOOR;
+        return fail(fmt::format("{} The game may now be partly updated.", full ? not_enough_storage_message(title, storage) : fmt::format("{}: copying the update into the game's folder failed: install the update again.", title)));
+    }
 
     update_progress();
 
     LOG_INFO("{} [{}] installed successfully!", emuenv.app_info.app_title, emuenv.app_info.app_title_id);
 
+    cleanup.finished = true;
     return true;
 }
 
-static std::vector<std::string> get_archive_contents_path(const ZipPtr &zip) {
+static std::vector<std::string> get_archive_contents_path(const ZipPtr &zip, bool *vitamin = nullptr) {
     mz_uint num_files = mz_zip_reader_get_num_files(zip.get());
     std::vector<std::string> content_path;
     std::string sfo_path = "sce_sys/param.sfo";
@@ -320,6 +415,8 @@ static std::vector<std::string> get_archive_contents_path(const ZipPtr &zip) {
         std::string m_filename = std::string(file_stat.m_filename);
         if (m_filename.contains("sce_module/steroid.suprx")) {
             LOG_CRITICAL("A Vitamin dump was detected, aborting installation...");
+            if (vitamin)
+                *vitamin = true;
 #ifdef __ANDROID__
             // SDL_ShowAndroidToast("Vitamin dumps are not supported!", 1, -1, 0, 0);
 #endif
@@ -373,25 +470,36 @@ std::vector<size_t> archive_install_order(const std::vector<fs::path> &archives)
     return order;
 }
 
-std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &archive_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback) {
+std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &archive_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback, std::string *failure) {
+    const std::string archive_name = fs_utils::path_to_utf8(archive_path.filename());
+    const auto fail = [&](std::string reason) {
+        LOG_ERROR("Archive install failed: {}", reason);
+        if (failure)
+            *failure = std::move(reason);
+        return std::vector<ContentInfo>{};
+    };
+
     FILE *vpk_fp = FOPEN(archive_path.c_str(), "rb");
     if (!vpk_fp) {
+        const int open_errno = errno;
         LOG_CRITICAL("Failed to load archive file in path: {}", fs_utils::path_to_utf8(archive_path));
-        return {};
+        return fail(fmt::format("Could not open {}{}.", archive_name, errno_suffix(open_errno)));
     }
 
     const ZipPtr zip(new mz_zip_archive, delete_zip);
     std::memset(zip.get(), 0, sizeof(*zip));
 
     if (!mz_zip_reader_init_cfile(zip.get(), vpk_fp, 0, 0)) {
+        const mz_zip_error error = mz_zip_peek_last_error(zip.get());
         LOG_CRITICAL("miniz error reading archive: {}", miniz_get_error(zip));
         fclose(vpk_fp);
-        return {};
+        return fail(fmt::format("{} is not a readable zip archive ({}). It may be incomplete or damaged: download it again.", archive_name, mz_zip_get_error_string(error)));
     }
 
     const mz_uint archive_num_files = mz_zip_reader_get_num_files(zip.get());
-    auto content_path = get_archive_contents_path(zip);
-    LOG_INFO("Archive {}: {} file(s), {} content(s) found", fs_utils::path_to_utf8(archive_path.filename()), archive_num_files, content_path.size());
+    bool vitamin = false;
+    auto content_path = get_archive_contents_path(zip, &vitamin);
+    LOG_INFO("Archive {}: {} file(s), {} content(s) found", archive_name, archive_num_files, content_path.size());
     if (content_path.empty()) {
         for (mz_uint i = 0; i < std::min<mz_uint>(archive_num_files, 8); i++) {
             mz_zip_archive_file_stat file_stat;
@@ -399,7 +507,8 @@ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &ar
                 LOG_ERROR("No installable content found; archive entry {}: '{}'", i, file_stat.m_filename);
         }
         fclose(vpk_fp);
-        return {};
+        return fail(vitamin ? fmt::format("{} is a Vitamin dump, which cannot be installed. Use a NoNpDrm dump instead.", archive_name)
+                            : fmt::format("No PS Vita game, update, DLC or theme was found in {} (nothing in it has a sce_sys/param.sfo or a theme.xml).", archive_name));
     }
 
     std::stable_partition(content_path.begin(), content_path.end(), [&](const std::string &path) { return !archive_content_is_patch(zip, path); });
@@ -416,9 +525,19 @@ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &ar
     for (auto &path : content_path) {
         current++;
         update_progress();
-        bool state = install_archive_content(emuenv, zip, path, progress_callback, reinstall_callback);
+        std::string content_failure;
+        bool state = false;
+        try {
+            state = install_archive_content(emuenv, zip, path, progress_callback, reinstall_callback, content_failure);
+        } catch (const std::exception &e) {
+            // a file call that throws (a full storage, a refused folder) must not take the app down; the content's folder went on the way out
+            LOG_ERROR("Install of archive content '{}' stopped: {}", path, e.what());
+            const std::optional<uint64_t> free_now = available_storage(emuenv.vita_fs_path);
+            content_failure = free_now && *free_now < INSTALL_STORAGE_FLOOR ? not_enough_storage_message(emuenv.app_info.app_title, InstallStorage{ emuenv.vita_fs_path })
+                                                                            : fmt::format("{}: the install stopped with an error ({}).", emuenv.app_info.app_title, e.what());
+        }
         // Can't use emplace_back due to Clang 15 for macos
-        content_installed.push_back({ emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id, path, state });
+        content_installed.push_back({ emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id, path, state, content_failure });
     }
 
     fclose(vpk_fp);

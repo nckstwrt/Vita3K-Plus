@@ -156,7 +156,7 @@ class InstallForegroundService : Service() {
         } else {
             InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_failed_package),
+                message = withFailure(getString(R.string.install_failed_package), NativeLib.lastInstallFailure()),
                 deleteOptions = deleteOptions
             )
         }
@@ -169,16 +169,21 @@ class InstallForegroundService : Service() {
         val success = InstallRepository.installArchive(path, forceReinstall = true) { pct, status ->
             onProgress(operationId, pct, status)
         }
-        return if (success) {
-            InstallResult(
+        val failure = NativeLib.lastInstallFailure()
+        return when {
+            success && failure.isBlank() -> InstallResult(
                 status = InstallResultStatus.SUCCESS,
                 message = getString(R.string.install_success_archive),
                 deleteOptions = deleteOptions
             )
-        } else {
-            InstallResult(
+            success -> InstallResult(
+                status = InstallResultStatus.PARTIAL,
+                message = withFailure(getString(R.string.install_partial_archive), failure),
+                deleteOptions = deleteOptions
+            )
+            else -> InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_failed_archive),
+                message = withFailure(getString(R.string.install_failed_archive), failure),
                 deleteOptions = deleteOptions
             )
         }
@@ -197,6 +202,8 @@ class InstallForegroundService : Service() {
         )
         val total = paths.size
         var successCount = 0
+        var completeCount = 0
+        val failures = mutableListOf<String>()
 
         val orderedPaths = NativeLib.archiveInstallOrder(paths.toTypedArray()).map { paths[it] }
         orderedPaths.forEachIndexed { index, path ->
@@ -212,26 +219,34 @@ class InstallForegroundService : Service() {
                 val overall = ((index + (pct / 100f)) / total.toFloat()) * 100f
                 onProgress(operationId, overall.toInt(), batchStatus)
             }
+            val failure = NativeLib.lastInstallFailure()
             if (success) {
                 successCount++
             }
+            if (failure.isBlank()) {
+                if (success) {
+                    completeCount++
+                }
+            } else {
+                failures += "$archiveName:\n$failure"
+            }
         }
 
-        val failureCount = total - successCount
+        val details = failures.joinToString("\n\n")
         return when {
-            successCount == total -> InstallResult(
+            completeCount == total -> InstallResult(
                 status = InstallResultStatus.SUCCESS,
-                message = getString(R.string.install_success_archive_batch, successCount),
+                message = getString(R.string.install_success_archive_batch, completeCount),
                 deleteOptions = deleteOptions
             )
             successCount > 0 -> InstallResult(
                 status = InstallResultStatus.PARTIAL,
-                message = getString(R.string.install_partial_archive_batch, successCount, failureCount),
+                message = withFailure(getString(R.string.install_partial_archive_batch, completeCount, total - completeCount), details),
                 deleteOptions = deleteOptions
             )
             else -> InstallResult(
                 status = InstallResultStatus.ERROR,
-                message = getString(R.string.install_failed_archive_batch, total),
+                message = withFailure(getString(R.string.install_failed_archive_batch, total), details),
                 deleteOptions = deleteOptions
             )
         }
@@ -271,6 +286,9 @@ class InstallForegroundService : Service() {
             )
         }
     }
+
+    private fun withFailure(message: String, failure: String): String =
+        if (failure.isBlank()) message else "$message\n\n$failure"
 
     private fun onProgress(operationId: Long, percent: Int, status: String) {
         InstallServiceController.updateProgress(operationId, percent, status)

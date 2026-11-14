@@ -2,6 +2,8 @@ package org.vita3k.emulator.ui.screens
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Inventory2
@@ -131,7 +133,7 @@ fun InstallResultDialog(
             )
         },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 Text(result.message)
                 if (result.deleteOptions.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(16.dp))

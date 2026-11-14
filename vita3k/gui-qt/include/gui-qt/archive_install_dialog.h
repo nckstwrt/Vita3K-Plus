@@ -33,6 +33,7 @@ struct ArchiveInstallResult {
     QString category;
     QString content_id;
     bool success = false;
+    QString failure;
 };
 
 class ArchiveWorker : public QObject {

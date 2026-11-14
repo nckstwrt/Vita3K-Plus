@@ -92,14 +92,16 @@ bool resolve_pkg_selection(const QStringList &selected_files, fs::path &pkg_path
 
 void PkgWorker::run() {
     std::string zrif_copy = m_zrif;
+    std::string failure;
     const bool ok = install_pkg(
         m_pkg_path,
         m_emuenv,
         zrif_copy,
         [this](float pct) {
             Q_EMIT progress(pct);
-        });
-    Q_EMIT finished(ok);
+        },
+        &failure);
+    Q_EMIT finished(ok, QString::fromStdString(failure));
 }
 
 PkgInstallDialog::PkgInstallDialog(EmuEnvState &emuenv, QWidget *parent)
@@ -280,7 +282,7 @@ void PkgInstallDialog::run_install(const fs::path &pkg_path,
     });
 
     connect(worker, &PkgWorker::finished, this,
-        [this, worker, thread, pkg_path, zrif](bool success) {
+        [this, worker, thread, pkg_path, zrif](bool success, const QString &failure) {
             thread->quit();
             thread->wait();
             worker->deleteLater();
@@ -290,7 +292,7 @@ void PkgInstallDialog::run_install(const fs::path &pkg_path,
 
             if (!success) {
                 QMessageBox::critical(this, tr("Installation Failed"),
-                    tr("Failed to install the package.\nCheck the log for details."));
+                    failure.isEmpty() ? tr("Failed to install the package.\nCheck the log for details.") : tr("Failed to install the package.\n\n%1").arg(failure));
                 reject();
                 return;
             }

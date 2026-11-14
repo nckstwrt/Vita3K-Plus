@@ -77,6 +77,25 @@ constexpr bool log_file_read = false;
 constexpr bool log_file_seek = false;
 constexpr bool log_file_stat = false;
 
+static long long ms_since(const std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+namespace {
+
+struct SlowIoCall {
+    const char *call;
+    const char *path;
+    const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    ~SlowIoCall() {
+        const long long ms = ms_since(start);
+        if (ms >= 1000)
+            LOG_WARN("{} of {} took {} ms", call ? call : "file call", path ? path : "?", ms);
+    }
+};
+
+} // namespace
+
 namespace vfs {
 
 bool read_file(const VitaIoDevice device, FileBuffer &buf, const fs::path &vita_fs_path, const fs::path &vfs_file_path) {
@@ -244,10 +263,26 @@ bool find_case_isens_path(IOState &io, VitaIoDevice &device, const fs::path &tra
     if (!fs::exists(final_path, ec))
         return false;
 
+    const auto walk_start = std::chrono::steady_clock::now();
+    auto next_report = walk_start + std::chrono::seconds(2);
+    LOG_INFO("Case-insensitive lookup of {}: indexing {}", system_path, final_path);
     std::vector<std::pair<std::string, std::string>> found;
     for (fs::recursive_directory_iterator file(final_path, ec), end; !ec && file != end; file.increment(ec)) {
         found.emplace_back(string_utils::tolower(file->path().string()), file->path().string());
+        if ((found.size() % 32) == 0 && std::chrono::steady_clock::now() >= next_report) {
+            next_report = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            LOG_WARN("Case-insensitive lookup of {}: still indexing {} after {} ms, {} entries so far, now at {}", system_path, final_path, ms_since(walk_start),
+                found.size(), found.back().second);
+        }
     }
+    const long long walk_ms = ms_since(walk_start);
+    if (ec)
+        LOG_WARN("Case-insensitive lookup of {}: indexing {} stopped after {} entries and {} ms, after {}: {} (the index is not kept, so the next miss walks it again)",
+            system_path, final_path, found.size(), walk_ms, found.empty() ? final_path : found.back().second, ec.message());
+    else if (walk_ms >= 1000)
+        LOG_WARN("Case-insensitive lookup of {}: indexing {} took {} ms for {} entries", system_path, final_path, walk_ms, found.size());
+    else
+        LOG_INFO("Case-insensitive lookup of {}: indexed {} entries of {} in {} ms", system_path, found.size(), final_path, walk_ms);
     const std::lock_guard<std::mutex> lock(io.cachemap_mutex);
     for (auto &[lower, original] : found)
         io.cachemap.emplace(std::move(lower), std::move(original));
@@ -418,6 +453,7 @@ fs::path expand_path(IOState &io, const char *path, const fs::path &vita_fs_path
 }
 
 SceUID open_file(IOState &io, const char *path, const int flags, const fs::path &vita_fs_path, const char *export_name) {
+    const SlowIoCall slow_call{ export_name, path };
     io.guest_io_ops.fetch_add(1, std::memory_order_relaxed);
     auto device = device::get_device(path);
     auto device_for_icase = device;
@@ -838,6 +874,7 @@ SceOff tell_file(IOState &io, const SceUID fd, const char *export_name) {
 }
 
 int stat_file(IOState &io, const char *file, SceIoStat *statp, const fs::path &vita_fs_path, const char *export_name, const SceUID fd) {
+    const SlowIoCall slow_call{ export_name, file };
     assert(statp != nullptr);
 
     memset(statp, '\0', sizeof(SceIoStat));
@@ -1070,6 +1107,7 @@ int rename(IOState &io, const char *old_name, const char *new_name, const fs::pa
 }
 
 SceUID open_dir(IOState &io, const char *path, const fs::path &vita_fs_path, const char *export_name) {
+    const SlowIoCall slow_call{ export_name, path };
     io.guest_io_ops.fetch_add(1, std::memory_order_relaxed);
     auto device = device::get_device(path);
     auto device_for_icase = device;

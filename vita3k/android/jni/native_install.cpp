@@ -25,6 +25,20 @@
 #include <rif2zrif.h>
 #include <util/log.h>
 
+#include <mutex>
+
+namespace {
+
+std::mutex s_install_failure_mutex;
+std::string s_install_failure;
+
+void set_install_failure(std::string text) {
+    const std::lock_guard<std::mutex> lock(s_install_failure_mutex);
+    s_install_failure = std::move(text);
+}
+
+} // namespace
+
 extern "C" {
 
 JNIEXPORT jstring JNICALL
@@ -53,6 +67,7 @@ Java_org_vita3k_emulator_NativeLib_installFirmware(JNIEnv *env, jclass, jstring 
 
 JNIEXPORT jboolean JNICALL
 Java_org_vita3k_emulator_NativeLib_installPkg(JNIEnv *env, jclass, jstring path_str, jstring zrif_str, jobject callback) {
+    set_install_failure("The emulator is not ready to install yet.");
     auto *emuenv = get_emuenv();
     if (!emuenv)
         return JNI_FALSE;
@@ -65,12 +80,15 @@ Java_org_vita3k_emulator_NativeLib_installPkg(JNIEnv *env, jclass, jstring path_
         progress_callback.call_progress(static_cast<int>(percent), "Installing package...");
     };
 
-    const bool success = install_pkg(fs::path(path), *emuenv, zrif, progress_fn);
+    std::string failure;
+    const bool success = install_pkg(fs::path(path), *emuenv, zrif, progress_fn, &failure);
     if (success) {
         LOG_INFO("PKG installed successfully");
+        set_install_failure({});
         app::scan_apps(*emuenv);
     } else {
-        LOG_ERROR("PKG installation failed for: {} (zRIF {})", path, zrif.empty() ? "not provided" : "provided");
+        LOG_ERROR("PKG installation failed for: {} (zRIF {}): {}", path, zrif.empty() ? "not provided" : "provided", failure);
+        set_install_failure(failure.empty() ? std::string("The package could not be installed. The log has the details.") : failure);
     }
 
     return success ? JNI_TRUE : JNI_FALSE;
@@ -80,6 +98,7 @@ JNIEXPORT jboolean JNICALL
 Java_org_vita3k_emulator_NativeLib_installArchive(JNIEnv *env, jclass, jstring path_str, jobject callback, jboolean force_reinstall) {
     const std::string path = jstring_to_string(env, path_str);
     LOG_INFO("installArchive: '{}' force_reinstall={}", path, static_cast<bool>(force_reinstall));
+    set_install_failure("The emulator is not ready to install yet.");
 
     auto *emuenv = get_emuenv();
     if (!emuenv) {
@@ -100,12 +119,19 @@ Java_org_vita3k_emulator_NativeLib_installArchive(JNIEnv *env, jclass, jstring p
     };
 
     const auto reinstall_fn = [force_reinstall](const std::string &, const std::string &) -> bool { return static_cast<bool>(force_reinstall); };
-    const auto result = install_archive(*emuenv, fs::path(path), progress_fn, reinstall_fn);
+    std::string archive_failure;
+    const auto result = install_archive(*emuenv, fs::path(path), progress_fn, reinstall_fn, &archive_failure);
     bool any_installed = false;
+    std::string failures;
     for (const auto &content : result) {
-        LOG_INFO("installArchive: content '{}' [{}] -> {}", content.title, content.title_id, content.state ? "installed" : "FAILED");
+        LOG_INFO("installArchive: content '{}' [{}] -> {}{}", content.title, content.title_id, content.state ? "installed" : "FAILED", content.failure.empty() ? "" : ": " + content.failure);
         any_installed |= content.state;
+        if (!content.state)
+            failures += (failures.empty() ? "" : "\n\n") + (content.failure.empty() ? content.title + " could not be installed." : content.failure);
     }
+    if (result.empty())
+        failures = archive_failure.empty() ? std::string("Nothing could be installed from the archive.") : archive_failure;
+    set_install_failure(failures);
     if (any_installed)
         app::scan_apps(*emuenv);
 
@@ -173,6 +199,12 @@ Java_org_vita3k_emulator_NativeLib_convertRifToZrif(JNIEnv *env, jclass, jstring
 
     const std::string zrif = rif2zrif(binfile);
     return env->NewStringUTF(zrif.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_vita3k_emulator_NativeLib_lastInstallFailure(JNIEnv *env, jclass) {
+    const std::lock_guard<std::mutex> lock(s_install_failure_mutex);
+    return env->NewStringUTF(s_install_failure.c_str());
 }
 
 } // extern "C"

@@ -374,6 +374,44 @@ static std::string describe_wait_target(KernelState &kernel, MemState &mem, cons
     return {};
 }
 
+static std::string guest_string_at(const MemState &mem, const uint32_t addr) {
+    if (addr < 0x1000)
+        return {};
+    char text[257] = {};
+    uint32_t size = 256;
+    if (!debug_safe_copy_guest(mem, addr, text, size)) {
+        // the string may end close to the end of its mapping
+        const uint32_t to_page_end = 0x1000 - (addr & 0xFFF);
+        size = to_page_end < size ? to_page_end : size;
+        if (!debug_safe_copy_guest(mem, addr, text, size))
+            return {};
+    }
+    const size_t length = strnlen(text, size);
+    if (length < 2)
+        return {};
+    for (size_t i = 0; i < length; i++) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c < 0x20 || c == 0x7F)
+            return {};
+    }
+    return std::string(text, length) + (length == size ? "..." : "");
+}
+
+static std::string register_strings(const MemState &mem, CPUState &cpu) {
+    std::string out;
+    for (int ri = 0; ri <= 7; ri++) {
+        const std::string text = guest_string_at(mem, read_reg(cpu, ri));
+        if (!text.empty())
+            out += fmt::format(" r{}->\"{}\"", ri, text);
+    }
+    return out;
+}
+
+// Whether the thread is inside an HLE call now and how many it has made: an unchanged count across two dumps is one call that never returned.
+static std::string hle_state(const ThreadState &t) {
+    return fmt::format(" | inside an HLE call: {}, last HLE call {}, HLE calls so far {}", t.inside_hle() ? "yes" : "no", import_name(t.last_import_nid), t.hle_calls_entered());
+}
+
 static std::string recent_imports(const ThreadState &t) {
     std::string out;
     const uint8_t pos = t.import_ring_pos;
@@ -408,6 +446,7 @@ void KernelState::log_thread_hang_dump() {
             line = fmt::format("thread {} ({}) prio={} aff=0x{:X} status=run pc~0x{:X} lr~0x{:X} last_import_nid=0x{:08X} import_lr=0x{:X}", t->name, t->id, t->priority, static_cast<uint32_t>(t->affinity_mask), run_pc, read_lr(*t->cpu), t->last_import_nid, t->last_import_lr);
             for (int ri = 0; ri <= 7; ri++)
                 line += fmt::format(" r{}=0x{:X}", ri, read_reg(*t->cpu, ri));
+            line += hle_state(*t) + register_strings(t->get_mem(), *t->cpu);
             uint32_t code[16];
             if (debug_safe_copy_guest(t->get_mem(), run_pc >= 32 ? run_pc - 32 : 0, code, sizeof(code))) {
                 line += fmt::format("\n  code @0x{:X}:", run_pc >= 32 ? run_pc - 32 : 0);
@@ -437,7 +476,7 @@ void KernelState::log_thread_hang_dump() {
                     regs += fmt::format(" r{}=0x{:X}", ri, rv[ri]);
                 }
                 regs += fmt::format(" sp=0x{:X} lr=0x{:X}", read_sp(*t->cpu), read_lr(*t->cpu));
-                line += regs;
+                line += regs + hle_state(*t) + register_strings(tmem, *t->cpu);
                 const auto dump_words = [&](uint32_t addr, int nwords, const std::string &label) {
                     std::vector<uint32_t> w(static_cast<size_t>(nwords));
                     if (addr < 0x1000 || (addr & 3) || !debug_safe_copy_guest(tmem, addr, w.data(), static_cast<uint32_t>(nwords * 4)))

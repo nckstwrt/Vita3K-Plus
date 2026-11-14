@@ -99,6 +99,8 @@ QFrame *make_result_row(const ArchiveInstallResult &result, QWidget *parent) {
     if (!result.title_id.isEmpty())
         meta_parts.push_back(result.title_id);
     text_col->addWidget(make_muted_label(meta_parts.join(QStringLiteral(" | ")), row));
+    if (!result.success && !result.failure.isEmpty())
+        text_col->addWidget(make_muted_label(result.failure, row));
 
     layout->addLayout(text_col, 1);
 
@@ -133,7 +135,8 @@ void ArchiveWorker::run() {
                 Q_EMIT file_progress(*v.progress);
         };
 
-        const std::vector<ContentInfo> contents = install_archive(m_emuenv, archive_path, progress_cb, m_reinstall_cb);
+        std::string archive_failure;
+        const std::vector<ContentInfo> contents = install_archive(m_emuenv, archive_path, progress_cb, m_reinstall_cb, &archive_failure);
 
         if (contents.empty()) {
             ArchiveInstallResult r;
@@ -141,6 +144,7 @@ void ArchiveWorker::run() {
             r.archive_full_path = archive_path;
             r.title = QObject::tr("(incompatible or no content found)");
             r.success = false;
+            r.failure = QString::fromStdString(archive_failure);
             m_results.append(r);
         } else {
             for (const auto &info : contents) {
@@ -152,6 +156,7 @@ void ArchiveWorker::run() {
                 r.category = QString::fromStdString(info.category);
                 r.content_id = QString::fromStdString(info.content_id);
                 r.success = info.state;
+                r.failure = QString::fromStdString(info.failure);
                 m_results.append(r);
 
                 Q_EMIT current_title_changed(r.title);

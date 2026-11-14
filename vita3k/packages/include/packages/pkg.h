@@ -23,7 +23,13 @@
 #pragma once
 
 #include <emuenv/state.h>
+
+#include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 // Credits to mmozeiko https://github.com/mmozeiko/pkg2zip
 
@@ -81,6 +87,42 @@ struct PkgEntry {
     uint32_t padding;
 };
 
-bool install_pkg(const fs::path &pkg_path, EmuEnvState &emuenv, std::string &p_zRIF, const std::function<void(float)> &progress_callback = nullptr);
+bool install_pkg(const fs::path &pkg_path, EmuEnvState &emuenv, std::string &p_zRIF, const std::function<void(float)> &progress_callback = nullptr, std::string *failure = nullptr);
 std::string find_pkg_zrif(const fs::path &pkg_path, const fs::path &vita_fs_path);
-bool decrypt_install_nonpdrm(EmuEnvState &emuenv, const fs::path &drmlicpath, const fs::path &title_path);
+bool decrypt_install_nonpdrm(EmuEnvState &emuenv, const fs::path &drmlicpath, const fs::path &title_path, std::string *failure = nullptr);
+
+struct InstallStorage {
+    fs::path folder;
+    uint64_t unpacked = 0;
+    bool decrypts = false;
+    std::optional<uint64_t> free_at_start;
+};
+
+constexpr uint64_t INSTALL_STORAGE_FLOOR = 16ull << 20;
+
+std::optional<uint64_t> available_storage(const fs::path &path);
+std::string format_storage_size(uint64_t bytes);
+std::string not_enough_storage_message(const std::string &title, const InstallStorage &storage);
+int storage_errno(const boost::system::error_code &error);
+bool storage_ran_out(int write_errno, const fs::path &where, uint64_t still_needed);
+std::string errno_suffix(int error);
+void remove_failed_install(const fs::path &folder);
+
+struct FailedInstallCleanup {
+    std::vector<fs::path> folders;
+    bool finished = false;
+    FailedInstallCleanup() = default;
+    explicit FailedInstallCleanup(std::vector<fs::path> install_folders)
+        : folders(std::move(install_folders)) {}
+    FailedInstallCleanup(const FailedInstallCleanup &) = delete;
+    FailedInstallCleanup &operator=(const FailedInstallCleanup &) = delete;
+    ~FailedInstallCleanup() {
+        if (finished)
+            return;
+        try {
+            for (const auto &folder : folders)
+                remove_failed_install(folder);
+        } catch (...) {
+        }
+    }
+};
