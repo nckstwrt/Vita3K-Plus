@@ -1943,6 +1943,8 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
     return frag_fin_func;
 }
 
+static constexpr uint32_t NEAR_CLIP_VARYING_LOCATION = 15;
+
 static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvShaderParameters &parameters,
     const SceGxmProgram &program, utils::SpirvUtilFunctions &utils, const FeatureState &features, TranslationState &translation_state) {
     std::vector<std::vector<spv::Decoration>> decorations;
@@ -2011,6 +2013,7 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
 
     // gl_ClipDistance carries the three eye and far plane guards first, then the planes the program declares
     const bool emit_eye_clip = translation_state.is_vulkan && features.support_clip_distance && (vertex_outputs & SCE_GXM_VERTEX_PROGRAM_OUTPUT_POSITION);
+    const bool near_clip_in_fragment = translation_state.is_vulkan && !features.support_clip_distance && (vertex_outputs & SCE_GXM_VERTEX_PROGRAM_OUTPUT_POSITION);
     const uint32_t eye_clip_count = emit_eye_clip ? 3 : 0;
     uint32_t gxm_clip_count = 0;
     if (translation_state.is_vulkan && features.support_gxm_clip_planes) {
@@ -2102,7 +2105,7 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
                 const spv::Id pred = b.createOp(spv::OpFOrdLessThan, b.makeBoolType(), { b.createLoad(viewport_flag, spv::NoPrecision), half });
                 constexpr bool clip_at_near_plane = true;
                 spv::Id near_distance_var = spv::NoResult;
-                if (emit_eye_clip && clip_at_near_plane) {
+                if ((emit_eye_clip || near_clip_in_fragment) && clip_at_near_plane) {
                     near_distance_var = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, f32, "near_distance");
                     b.createStore(one, near_distance_var);
                 }
@@ -2221,6 +2224,20 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
                         far_distance = b.createBuiltinCall(f32, utils.std_builtins, GLSLstd450FMix, { far_distance, beyond_far, far_clip });
                     }
                     b.createStore(far_distance, clip_dist2_ref);
+                }
+                if (near_clip_in_fragment) {
+                    const spv::Id near_clip_out = b.createVariable(spv::NoPrecision, spv::StorageClassOutput, f32, "v_NearClip");
+                    b.addDecoration(near_clip_out, spv::DecorationLocation, NEAR_CLIP_VARYING_LOCATION);
+                    translation_state.interfaces.push_back(near_clip_out);
+                    spv::Id near_distance = spv::NoResult;
+                    if (near_distance_var != spv::NoResult) {
+                        near_distance = b.createLoad(near_distance_var, spv::NoPrecision);
+                    } else {
+                        const spv::Id clip_z = b.createLoad(utils::create_access_chain(b, spv::StorageClassOutput, out_var, { b.makeIntConstant(2) }), spv::NoPrecision);
+                        const spv::Id clip_w = b.createLoad(utils::create_access_chain(b, spv::StorageClassOutput, out_var, { b.makeIntConstant(3) }), spv::NoPrecision);
+                        near_distance = b.createBinOp(spv::OpFAdd, f32, clip_z, clip_w);
+                    }
+                    b.createStore(near_distance, near_clip_out);
                 }
             } else if (vo == SCE_GXM_VERTEX_PROGRAM_OUTPUT_PSIZE) {
                 b.addDecoration(out_var, spv::DecorationBuiltIn, spv::BuiltInPointSize);
@@ -2474,6 +2491,17 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
             b.addExecutionMode(spv_func_main, spv::ExecutionModeOriginUpperLeft);
         else
             b.addExecutionMode(spv_func_main, spv::ExecutionModeOriginLowerLeft);
+
+        // no gl_ClipDistance on Mali so drop the fragments in front of the GXM near plane which the vertex program could not clip
+        if (translation_state.is_vulkan && !features.support_clip_distance) {
+            const spv::Id near_clip_in = b.createVariable(spv::NoPrecision, spv::StorageClassInput, b.makeFloatType(32), "v_NearClip");
+            b.addDecoration(near_clip_in, spv::DecorationLocation, NEAR_CLIP_VARYING_LOCATION);
+            translation_state.interfaces.push_back(near_clip_in);
+            const spv::Id in_front = b.createBinOp(spv::OpFOrdLessThan, b.makeBoolType(), b.createLoad(near_clip_in, spv::NoPrecision), b.makeFloatConstant(0.0f));
+            spv::Builder::If near_clip_cond(in_front, spv::SelectionControlMaskNone, b);
+            b.makeStatementTerminator(spv::OpKill, "near_clip");
+            near_clip_cond.makeEndIf();
+        }
 
         if (program.is_frag_color_used() && features.should_use_shader_interlock()) {
             b.addExecutionMode(spv_func_main, spv::ExecutionModeSampleInterlockOrderedEXT);
