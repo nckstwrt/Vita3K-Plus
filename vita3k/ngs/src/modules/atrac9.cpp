@@ -22,6 +22,7 @@ extern "C" {
 #include <libswresample/swresample.h>
 }
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -461,8 +462,9 @@ bool Atrac9Module::process(KernelState &kern, const MemState &mem, const SceUID 
 
     logical->decoded_pcm.consume_frames(samples_to_be_passed);
     logical->samples_played += samples_to_be_passed;
-    state->samples_generated_since_key_on += samples_to_be_passed * SCE_NGS_MAX_SYSTEM_CHANNELS;
-    state->samples_generated_total += samples_to_be_passed * SCE_NGS_MAX_SYSTEM_CHANNELS;
+    const int32_t rack_channels = std::clamp<int32_t>(data.parent->rack->channels_per_voice, 1, SCE_NGS_MAX_SYSTEM_CHANNELS);
+    state->samples_generated_since_key_on += static_cast<int32_t>(samples_to_be_passed) * rack_channels;
+    state->samples_generated_total += static_cast<int32_t>(samples_to_be_passed) * rack_channels;
 
     if (!is_finished && limit > 0 && logical->samples_played >= static_cast<uint64_t>(limit)) {
         voice_lock.unlock();
