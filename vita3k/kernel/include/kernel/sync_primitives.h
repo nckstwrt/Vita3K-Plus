@@ -166,6 +166,12 @@ struct EventFlag : SyncPrimitive {
     WaitingThreadQueuePtr waiting_threads;
     int flags;
     bool deleted = false;
+    uint32_t pending_bits = 0;
+    SceUID pending_setter = 0;
+    uint32_t lost_bits = 0;
+    SceUID lost_setter = 0;
+    SceUID lost_clearer = 0;
+    uint64_t lost_ms = 0;
 };
 
 typedef std::shared_ptr<EventFlag> EventFlagPtr;

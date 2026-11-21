@@ -25,11 +25,26 @@
 #include <gxm/types.h>
 #include <shader/spirv_recompiler.h>
 
+#include <util/log.h>
 #include <vkutil/vkutil.h>
 
 #include <future>
+#include <set>
+#include <tuple>
 
 namespace renderer::vulkan {
+
+uint32_t scaled_size(const uint32_t guest_size, const float multiplier, const char *what) {
+    const uint32_t scaled = static_cast<uint32_t>(guest_size * multiplier);
+    if (scaled > 0 || guest_size == 0)
+        return scaled;
+    static std::mutex logged_mutex;
+    static std::set<std::tuple<const char *, uint32_t, float>> logged;
+    const std::lock_guard<std::mutex> lock(logged_mutex);
+    if (logged.size() < 64 && logged.emplace(what, guest_size, multiplier).second)
+        LOG_INFO("[RESCLAMP] {}: guest size {} at resolution x{} rounds down to 0 pixels, using 1", what, guest_size, multiplier);
+    return 1;
+}
 
 VKContext::VKContext(VKState &state, MemState &mem)
     : state(state)
@@ -173,12 +188,16 @@ VKContext::~VKContext() {
 
 VKRenderTarget::VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &params)
     : device(state.device)
-    , color(static_cast<uint32_t>(params.width * state.res_multiplier), static_cast<uint32_t>(params.height * state.res_multiplier), vk::Format::eR8G8B8A8Unorm)
-    , depthstencil(static_cast<uint32_t>(params.width * state.res_multiplier), static_cast<uint32_t>(params.height * state.res_multiplier), state.deep_stencil_use) {
-    width = static_cast<uint32_t>(params.width * state.res_multiplier);
-    height = static_cast<uint32_t>(params.height * state.res_multiplier);
+    , color(scaled_size(params.width, state.res_multiplier, "render target width"), scaled_size(params.height, state.res_multiplier, "render target height"), vk::Format::eR8G8B8A8Unorm)
+    , depthstencil(scaled_size(params.width, state.res_multiplier, "render target width"), scaled_size(params.height, state.res_multiplier, "render target height"), state.deep_stencil_use) {
+    width = scaled_size(params.width, state.res_multiplier, "render target width");
+    height = scaled_size(params.height, state.res_multiplier, "render target height");
     base_width = width;
     base_height = height;
+    if (width != static_cast<uint32_t>(params.width * state.res_multiplier) || height != static_cast<uint32_t>(params.height * state.res_multiplier))
+        LOG_INFO("[RESCLAMP] render target {}x{} (flags 0x{:X}, {} scene(s) per frame, multisample {}) at resolution x{} created at {}x{}",
+            params.width, params.height, params.flags, params.scenesPerFrame, static_cast<int>(params.multisampleMode), state.res_multiplier,
+            width, height);
 
     vk::ImageUsageFlags color_usage = vk::ImageUsageFlagBits::eColorAttachment;
     if (state.features.support_shader_interlock)

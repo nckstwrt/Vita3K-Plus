@@ -1203,6 +1203,7 @@ std::mutex g_gate_mutex;
 std::condition_variable g_gate_cv;
 std::atomic<int64_t> g_gate_last_cap_log_ns{ 0 };
 std::atomic<bool> g_gate_clock_warned{ false };
+constexpr int64_t WAKE_GATE_WAKING_CALL_CPU_US = 200;
 constexpr int64_t START_PREEMPT_CAP_NS = 20'000'000;
 constexpr bool START_PREEMPT_FOLLOWS_CORE_RULE = true;
 constexpr bool START_PREEMPT_RELEASED_BY_FILE_CALLS = true;
@@ -1421,8 +1422,14 @@ char ThreadState::host_state() const {
 
 void ThreadState::arm_wake_gate() {
     const ThreadState *const waker = g_tls_guest_thread;
-    if (!waker || waker == this || waker->priority >= priority)
+    if (!waker || waker == this || waker->priority > priority)
         return;
+    if (waker->priority == priority) {
+        const int waker_core = core_of(waker->affinity_mask);
+        const int own_core = core_of(affinity_mask);
+        if (waker_core < 0 || own_core < 0 || waker_core == own_core)
+            return;
+    }
     gate_h0 = waker->hle_returns.load(std::memory_order_acquire);
     gate_kind = wait_prim_kind;
     gate_uid = wait_prim_uid;
@@ -1441,6 +1448,7 @@ void ThreadState::wait_wake_gate() {
     const int64_t start = gate_now_ns();
     const int64_t cpu0 = waker->host_cpu_now();
     const int64_t cpu_needed = WAKE_GATE_CPU_US * WAKE_GATE_CPU_TICKS_PER_US;
+    int64_t cpu_base = waker->priority == priority ? -1 : cpu0;
     uint64_t hle_seen = 0;
     int64_t hle_seen_ns = 0;
     int64_t hle_next_state_ns = 0;
@@ -1458,7 +1466,9 @@ void ThreadState::wait_wake_gate() {
         if (cpu0 >= 0 && (iter == 0 || now - last_cpu_poll >= WAKE_GATE_CPU_POLL_NS)) {
             last_cpu_poll = now;
             const int64_t cpu = waker->host_cpu_now();
-            if (cpu < 0 || cpu - cpu0 >= cpu_needed)
+            if (cpu_base < 0 && cpu >= 0 && returns >= h0 + 1)
+                cpu_base = cpu;
+            if (cpu < 0 || (cpu_base >= 0 ? cpu - cpu_base >= cpu_needed : cpu - cpu0 >= WAKE_GATE_WAKING_CALL_CPU_US * WAKE_GATE_CPU_TICKS_PER_US))
                 break;
         }
         const uint64_t enters = waker->hle_enters.load();

@@ -57,4 +57,6 @@ void sync_visibility_index(VKContext &context, bool enable, uint32_t index, bool
 
 void refresh_pipeline(VKContext &context);
 
+uint32_t scaled_size(uint32_t guest_size, float multiplier, const char *what);
+
 } // namespace renderer::vulkan

@@ -49,7 +49,7 @@ void sync_clipping(VKContext &context) {
     case SCE_GXM_REGION_CLIP_OUTSIDE:
         context.scissor = vk::Rect2D{
             { static_cast<int32_t>(scissor_x * res_multiplier), static_cast<int32_t>(scissor_y * res_multiplier) },
-            { static_cast<uint32_t>(scissor_w * res_multiplier), static_cast<uint32_t>(scissor_h * res_multiplier) }
+            { scaled_size(scissor_w, res_multiplier, "scissor width"), scaled_size(scissor_h, res_multiplier, "scissor height") }
         };
         break;
     case SCE_GXM_REGION_CLIP_INSIDE:

@@ -204,6 +204,7 @@ struct KernelState {
     void log_eventflag_history();
     void log_condvar_history();
     int try_break_provable_evf_cycle(bool dry_run = false);
+    int rescue_lost_evf_sets(uint64_t min_age_ms = 1000);
     void clear_evf_cycle_history();
     std::atomic<int64_t> last_world_stop_epoch_ms{ 0 };
     // Last resort recovery for a full deadlock (called by the hang watchdog)

@@ -703,7 +703,7 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
 
     LOG_INFO("CPU Optimisation state: {}", emuenv.cfg.current_config.cpu_opt);
     LOG_INFO("ngs state: {}", emuenv.cfg.current_config.ngs_enable);
-    LOG_INFO("Resolution multiplier: {}", emuenv.cfg.resolution_multiplier);
+    LOG_INFO("Resolution multiplier: {} (global setting {})", emuenv.cfg.current_config.resolution_multiplier, emuenv.cfg.resolution_multiplier);
 
     if (emuenv.ctrl.controllers_num) {
         LOG_INFO("{} Controllers Connected", emuenv.ctrl.controllers_num);

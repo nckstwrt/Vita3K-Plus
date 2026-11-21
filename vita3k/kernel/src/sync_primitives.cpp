@@ -189,6 +189,14 @@ void evf_record(SceUID evf, SceUID thread, uint8_t op, uint32_t bits, uint32_t f
     evf_ring[idx % EVF_RING_SIZE] = EvfOp{ ms, evf, thread, op, bits, flags_after, woken };
 }
 
+uint64_t evf_now_ms() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+SceUID evf_calling_thread() {
+    return g_tls_guest_thread ? g_tls_guest_thread->id : 0;
+}
+
 // A condvar hang is either the game never producing or a signal we delivered to nobody
 struct CondOp {
     uint64_t ms;
@@ -2183,10 +2191,19 @@ SceUID eventflag_clear(KernelState &kernel, const char *export_name, SceUID evfI
             export_name, evfId, bitPattern);
     }
 
+    const SceUID clearer = evf_calling_thread();
     const std::lock_guard<std::mutex> event_lock(event->mutex);
 
+    const uint32_t erased = static_cast<uint32_t>(event->flags) & ~bitPattern & event->pending_bits;
+    if (erased) {
+        event->lost_bits |= erased;
+        event->lost_setter = event->pending_setter;
+        event->lost_clearer = clearer;
+        event->lost_ms = evf_now_ms();
+    }
+    event->pending_bits &= bitPattern;
     event->flags &= bitPattern;
-    evf_record(evfId, 0, 1, bitPattern, event->flags, 0);
+    evf_record(evfId, clearer, 1, bitPattern, event->flags, 0);
 
     return SCE_KERNEL_OK;
 }
@@ -2288,6 +2305,7 @@ static int eventflag_waitorpoll(KernelState &kernel, const char *export_name, Sc
     }
 
     if (condition) {
+        const uint32_t taken = static_cast<uint32_t>(event->flags) & flags;
         if (wait & SCE_EVENT_WAITCLEAR) {
             event->flags = 0;
         }
@@ -2295,6 +2313,7 @@ static int eventflag_waitorpoll(KernelState &kernel, const char *export_name, Sc
         if (wait & SCE_EVENT_WAITCLEAR_PAT) {
             event->flags &= ~flags;
         }
+        event->pending_bits &= ~taken & static_cast<uint32_t>(event->flags);
         evf_record(event_id, thread_id, 2, flags, event->flags, 0);
 
         return SCE_KERNEL_OK;
@@ -2415,6 +2434,94 @@ int KernelState::try_break_provable_evf_cycle(bool dry_run) {
         std::erase_if(evf_dead_since, [&dead_now](const auto &entry) { return !dead_now.count(entry.first); });
     }
     return broken;
+}
+
+int KernelState::rescue_lost_evf_sets(uint64_t min_age_ms) {
+    struct Waiter {
+        SceUID tid;
+        uint32_t wanted;
+        uint32_t mode;
+    };
+    struct FlagSnap {
+        std::string name;
+        uint32_t flags = 0;
+        std::vector<Waiter> waiters;
+        uint32_t lost = 0;
+        SceUID lost_setter = 0;
+        SceUID lost_clearer = 0;
+        uint64_t lost_ms = 0;
+    };
+    std::unordered_map<SceUID, FlagSnap> waited;
+    std::unordered_map<SceUID, SceUID> thread_waits_on;
+    bool any_lost = false;
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        for (const auto &[uid, event] : eventflags) {
+            const std::lock_guard<std::mutex> evlock(event->mutex);
+            if (event->waiting_threads->empty())
+                continue;
+            FlagSnap snap;
+            snap.name = event->name;
+            snap.flags = static_cast<uint32_t>(event->flags);
+            for (const auto &w : *event->waiting_threads) {
+                if (!w.thread)
+                    continue;
+                snap.waiters.push_back({ w.thread->id, static_cast<uint32_t>(w.flags), static_cast<uint32_t>(w.wait) });
+                thread_waits_on[w.thread->id] = uid;
+            }
+            snap.lost = event->lost_bits;
+            snap.lost_setter = event->lost_setter;
+            snap.lost_clearer = event->lost_clearer;
+            snap.lost_ms = event->lost_ms;
+            any_lost |= snap.lost != 0;
+            waited.emplace(uid, std::move(snap));
+        }
+    }
+    if (!any_lost)
+        return 0;
+
+    std::unordered_map<SceUID, std::set<SceUID>> setters_snapshot;
+    {
+        const std::lock_guard<std::mutex> lock(evf_setters_mutex);
+        setters_snapshot = evf_setters;
+    }
+    const auto thread_name = [this](const SceUID tid) {
+        const ThreadStatePtr t = get_thread(tid);
+        return t ? t->name : std::string("?");
+    };
+
+    const uint64_t now_ms = evf_now_ms();
+    int rescued = 0;
+    for (const auto &[uid, snap] : waited) {
+        if (!snap.lost || now_ms - snap.lost_ms < min_age_ms)
+            continue;
+        const auto st = setters_snapshot.find(uid);
+        if (st == setters_snapshot.end() || st->second.empty()
+            || std::any_of(st->second.begin(), st->second.end(), [&](const SceUID setter) { return !thread_waits_on.count(setter); }))
+            continue;
+        for (const Waiter &w : snap.waiters) {
+            const uint32_t give = snap.lost & w.wanted;
+            if (!give || w.tid == snap.lost_setter)
+                continue;
+            const uint32_t have = snap.flags | give;
+            if ((w.mode & SCE_EVENT_WAITOR) ? !(have & w.wanted) : (have & w.wanted) != w.wanted)
+                continue;
+            LOG_WARN("Event flag {} '{}': '{}' ({}) cleared bits 0x{:X} that '{}' ({}) had set before any thread took them, and '{}' ({}) would wait for them forever (every thread that ever set this flag is blocked), ignoring the clear for those bits",
+                uid, snap.name, thread_name(snap.lost_clearer), snap.lost_clearer, give, thread_name(snap.lost_setter), snap.lost_setter,
+                thread_name(w.tid), w.tid);
+            {
+                const EventFlagPtr event = lock_and_find(uid, eventflags, mutex);
+                if (!event)
+                    break;
+                const std::lock_guard<std::mutex> evlock(event->mutex);
+                event->lost_bits &= ~give;
+            }
+            eventflag_set(*this, "lost_set_rescue", 0, uid, give);
+            rescued++;
+            break;
+        }
+    }
+    return rescued;
 }
 
 void KernelState::clear_evf_cycle_history() {
@@ -2580,6 +2687,7 @@ SceInt32 eventflag_set(KernelState &kernel, const char *export_name, SceUID thre
     {
         const std::lock_guard<std::mutex> event_lock(event->mutex);
         event->flags |= bitPattern;
+        uint32_t taken = 0;
 
         for (auto it = event->waiting_threads->begin(); it != event->waiting_threads->end();) {
             const auto waiting_thread_data = *it;
@@ -2594,6 +2702,7 @@ SceInt32 eventflag_set(KernelState &kernel, const char *export_name, SceUID thre
             }
 
             if (condition) {
+                taken |= static_cast<uint32_t>(event->flags) & waiting_flags;
                 if (waiting_thread_data.outBits) {
                     *waiting_thread_data.outBits = event->flags;
                 }
@@ -2618,6 +2727,12 @@ SceInt32 eventflag_set(KernelState &kernel, const char *export_name, SceUID thre
                 ++it;
             }
         }
+        event->lost_bits &= ~bitPattern;
+        if (thread_id > 0) {
+            event->pending_bits |= bitPattern;
+            event->pending_setter = thread_id;
+        }
+        event->pending_bits &= ~taken & static_cast<uint32_t>(event->flags);
         evf_record(evfId, thread_id, 0, bitPattern, event->flags, woken_count);
     }
 
@@ -2661,6 +2776,8 @@ SceInt32 eventflag_cancel(KernelState &kernel, const char *export_name, SceUID t
     }
 
     event->flags = pattern;
+    event->pending_bits = 0;
+    event->lost_bits = 0;
 
     if (num_wait_threads)
         *num_wait_threads = nb_threads;

@@ -18,6 +18,7 @@
 #include <renderer/vulkan/surface_cache.h>
 
 #include <gxm/functions.h>
+#include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #include <renderer/vulkan/state.h>
 #include <renderer/vulkan/types.h>
@@ -759,8 +760,8 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
     const uint32_t original_width = color->width;
     const uint32_t original_height = color->height;
 
-    uint32_t width = static_cast<uint32_t>(original_width * state.res_multiplier);
-    uint32_t height = static_cast<uint32_t>(original_height * state.res_multiplier);
+    uint32_t width = scaled_size(original_width, state.res_multiplier, "colour surface width");
+    uint32_t height = scaled_size(original_height, state.res_multiplier, "colour surface height");
 
     bool overlap = true;
 
@@ -1012,8 +1013,8 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
     const uint32_t original_width = gxm::get_width(texture);
     const uint32_t original_height = gxm::get_height(texture);
 
-    const uint32_t width = static_cast<uint32_t>(original_width * state.res_multiplier);
-    const uint32_t height = static_cast<uint32_t>(original_height * state.res_multiplier);
+    const uint32_t width = scaled_size(original_width, state.res_multiplier, "colour surface read as a texture, width");
+    const uint32_t height = scaled_size(original_height, state.res_multiplier, "colour surface read as a texture, height");
 
     uint32_t stride_bytes = 0;
     SurfaceTiling tiling = SurfaceTiling::Swizzled;
@@ -2296,8 +2297,8 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
         return std::nullopt;
 
     // take upscaling into account
-    uint32_t width = static_cast<uint32_t>(memory_width * state.res_multiplier);
-    uint32_t height = static_cast<uint32_t>(memory_height * state.res_multiplier);
+    uint32_t width = scaled_size(static_cast<uint32_t>(memory_width), state.res_multiplier, "depth surface read as a texture, width");
+    uint32_t height = scaled_size(static_cast<uint32_t>(memory_height), state.res_multiplier, "depth surface read as a texture, height");
     uint32_t total_bytes = bytes_per_sample * stride_samples * memory_height;
 
     const uint32_t address = texture.data_addr << 2;

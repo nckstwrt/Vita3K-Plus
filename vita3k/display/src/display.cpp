@@ -256,6 +256,7 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
             static int idle_render_dumps = 0;
             static uint64_t last_create_value = 0;
             static uint64_t last_create_change_vblank = 0;
+            static uint64_t last_rescue_try_vblank = 0;
             const auto renderer_heartbeat = [&]() {
                 if (!emuenv.renderer)
                     return;
@@ -295,6 +296,7 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
                 idle_render_dumps = 0;
                 last_create_value = 0;
                 last_create_change_vblank = 0;
+                last_rescue_try_vblank = 0;
             }
             last_seen_vblanks = vblanks;
             const bool unpaused = !emuenv.kernel.is_threads_paused();
@@ -414,6 +416,14 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
                 renderer_heartbeat();
                 LOG_ERROR("IDLE-RENDER DISPLAY QUEUE: depth={} worker_state={} entries_done={}",
                     emuenv.gxm.display_queue.size(), emuenv.gxm.display_worker_state.load(), emuenv.gxm.display_entries_done.load());
+            }
+
+            constexpr uint64_t LOST_SET_RESCUE_VBLANKS = 60;
+            constexpr uint64_t LOST_SET_RESCUE_RETRY_VBLANKS = 30;
+            if (!never_flipped && stall_vblanks > LOST_SET_RESCUE_VBLANKS && unpaused && renderer_idle_vblanks > LOST_SET_RESCUE_VBLANKS
+                && (last_rescue_try_vblank == 0 || vblanks - last_rescue_try_vblank >= LOST_SET_RESCUE_RETRY_VBLANKS)) {
+                last_rescue_try_vblank = vblanks;
+                emuenv.kernel.rescue_lost_evf_sets();
             }
 
             // Cycle breaker
