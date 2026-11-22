@@ -141,10 +141,10 @@ void VKState::wait_thread_function(const MemState &mem) {
 
                            // don't reset them, the reset will be done in the new_frame function
                            // and these fences can still be waited for during texture uploading
-                           std::unique_lock<std::mutex> lock(request.context->new_frame_mutex);
-                           request.context->last_frame_waited = request.frame_timestamp;
+                           std::unique_lock<std::mutex> lock(state.new_frame_mutex);
+                           state.last_frame_waited = request.frame_timestamp;
                            lock.unlock();
-                           request.context->new_frame_condv.notify_one();
+                           state.new_frame_condv.notify_one();
                        },
                        [&](BufferSyncRequest &request) {
                            stat_buffer_syncs++;
@@ -394,10 +394,10 @@ void VKContext::start_recording(bool first_in_scene) {
         return;
     }
 
-    if (render_target->last_used_frame != frame_timestamp) {
+    if (render_target->last_used_frame != state.frame_timestamp) {
         // reset idx if we are in a new frame
         render_target->cmd_buffer_idx = 0;
-        render_target->last_used_frame = frame_timestamp;
+        render_target->last_used_frame = state.frame_timestamp;
     }
 
     // safety check
@@ -826,7 +826,7 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
 
     // the vertex ring data of this submission stays untouched until its fence has signalled
     if (fence && vertex_stream_ring_buffer.handle() && (vertex_ring_marks.empty() || vertex_ring_marks.back().end != vertex_stream_ring_buffer.position()))
-        vertex_ring_marks.push_back({ vertex_stream_ring_buffer.position(), fence, frame_timestamp });
+        vertex_ring_marks.push_back({ vertex_stream_ring_buffer.position(), fence, state.frame_timestamp });
     for (vkutil::Buffer &old_ring : vertex_ring_retired)
         state.frame().destroy_queue.add_buffer(old_ring);
     vertex_ring_retired.clear();
@@ -1345,32 +1345,33 @@ vk::ImageView VKContext::macrotile_pre_scene_view(const vk::Format format, const
 }
 
 void new_frame(VKContext &context) {
-    if (context.state.features.enable_memory_mapping) {
-        FrameDoneRequest request = { context.frame_timestamp, &context };
-        context.state.request_queue.push(request);
+    VKState &state = context.state;
+    if (state.features.enable_memory_mapping) {
+        FrameDoneRequest request = { state.frame_timestamp };
+        state.request_queue.push(request);
 
-        context.state.surface_cache.clear_surfaces_changed();
+        state.surface_cache.clear_surfaces_changed();
     }
 
-    context.frame_timestamp++;
-    context.state.current_frame_idx = context.frame_timestamp % MAX_FRAMES_RENDERING;
+    state.frame_timestamp++;
+    state.current_frame_idx = state.frame_timestamp % MAX_FRAMES_RENDERING;
 
-    vk::Device device = context.state.device;
-    FrameObject &frame = context.state.frame();
+    vk::Device device = state.device;
+    FrameObject &frame = state.frame();
 
     // wait on all fences still present to make sure
     if (!frame.rendered_fences.empty()) {
         // wait for the fences, then reset them
 
-        if (context.state.features.enable_memory_mapping) {
+        if (state.features.enable_memory_mapping) {
             // this will underflow for the first MAX_FRAMES_RENDERING frames
             // but that's not an issue as frame.rendered_fences will be empty
-            uint64_t previous_frame_timestamp = context.frame_timestamp - MAX_FRAMES_RENDERING;
+            uint64_t previous_frame_timestamp = state.frame_timestamp - MAX_FRAMES_RENDERING;
 
             // the wait is done by the wait thread
-            std::unique_lock<std::mutex> lock(context.new_frame_mutex);
-            context.new_frame_condv.wait(lock, [&]() {
-                return context.last_frame_waited >= previous_frame_timestamp;
+            std::unique_lock<std::mutex> lock(state.new_frame_mutex);
+            state.new_frame_condv.wait(lock, [&]() {
+                return state.last_frame_waited >= previous_frame_timestamp;
             });
         } else {
             auto result = device.waitForFences(frame.rendered_fences, VK_TRUE, std::numeric_limits<uint64_t>::max());
@@ -1382,7 +1383,7 @@ void new_frame(VKContext &context) {
         }
 
         // the frame waited for above is done with its part of the vertex ring and its fences are about to be reset
-        while (!context.vertex_ring_marks.empty() && context.vertex_ring_marks.front().frame + MAX_FRAMES_RENDERING <= context.frame_timestamp) {
+        while (!context.vertex_ring_marks.empty() && context.vertex_ring_marks.front().frame + MAX_FRAMES_RENDERING <= state.frame_timestamp) {
             context.vertex_ring_free = context.vertex_ring_marks.front().end;
             context.vertex_ring_marks.pop_front();
         }
@@ -1408,8 +1409,8 @@ void new_frame(VKContext &context) {
     context.last_vert_texture_count = ~0;
     context.last_frag_texture_count = ~0;
 
-    frame.frame_timestamp = context.frame_timestamp;
-    context.state.texture_cache.current_frame++;
+    frame.frame_timestamp = state.frame_timestamp;
+    state.texture_cache.current_frame++;
 }
 
 void signal_sync_object(VKState &state, SceGxmSyncObject *sync_object, uint32_t timestamp) {

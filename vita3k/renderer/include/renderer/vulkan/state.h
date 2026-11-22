@@ -131,6 +131,8 @@ struct VKState : public renderer::State {
 
     // objects for which one copy is needed for every frame being rendered at the same time
     std::array<FrameObject, MAX_FRAMES_RENDERING> frames;
+    // shared by all the contexts like the frame objects
+    uint64_t frame_timestamp = 1;
     // start at 1 because last_frame_waited is set to 0
     int current_frame_idx = 1;
 
@@ -175,6 +177,9 @@ struct VKState : public renderer::State {
     // queue where we put requests that need to wait for the GPU
     Queue<WaitThreadRequest> request_queue;
     std::thread gpu_request_wait_thread;
+    std::mutex new_frame_mutex;
+    std::condition_variable new_frame_condv;
+    uint64_t last_frame_waited = 0;
 
     vkutil::Image default_image;
     vkutil::Image default_raw_image;

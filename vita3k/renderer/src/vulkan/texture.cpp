@@ -138,8 +138,8 @@ void VKTextureCache::evict_entry(TextureCacheInfo &info, TextureCacheEntry &entr
         uint64_t waited = 0;
         const bool waited_known = context && state.features.enable_memory_mapping;
         if (waited_known) {
-            const std::lock_guard<std::mutex> lock(context->new_frame_mutex);
-            waited = context->last_frame_waited;
+            const std::lock_guard<std::mutex> lock(state.new_frame_mutex);
+            waited = state.last_frame_waited;
         }
         const uint64_t used = last_use_timestamp[info.index];
         const bool in_flight = waited_known && used > waited;
@@ -147,14 +147,14 @@ void VKTextureCache::evict_entry(TextureCacheInfo &info, TextureCacheEntry &entr
         const std::lock_guard<std::mutex> lock(trace.mutex);
         if (!trace.evictions.empty())
             trace.evictions[trace.evictions_total % trace.evictions.size()] = { std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
-                std::bit_cast<uint64_t>(entry.texture.image), std::bit_cast<uint64_t>(entry.texture.view), entry.image_bytes, current_frame, info.last_use_frame, context ? context->frame_timestamp : 0,
+                std::bit_cast<uint64_t>(entry.texture.image), std::bit_cast<uint64_t>(entry.texture.view), entry.image_bytes, current_frame, info.last_use_frame, context ? state.frame_timestamp : 0,
                 used, waited, entry.texture.width, entry.texture.height, static_cast<uint32_t>(entry.texture.format), deferred, waited_known, in_flight };
         trace.evictions_total++;
         if (in_flight) {
             batch_in_flight++;
             if (++trace.evictions_in_flight <= 32 || trace.evictions_in_flight % 1000 == 0)
                 LOG_WARN("[EVICT] {}x{} texture last bound in frame {} evicted in frame {} while the GPU has only confirmed frame {} done ({}, #{})", entry.texture.width, entry.texture.height,
-                    used, context->frame_timestamp, waited, deferred ? "queued for destruction" : "destroyed at once", trace.evictions_in_flight);
+                    used, state.frame_timestamp, waited, deferred ? "queued for destruction" : "destroyed at once", trace.evictions_in_flight);
         }
     }
     forget_content(info);
@@ -414,7 +414,7 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
     // if we are not using the previous buffer, we wait if the buffer was used at least once,
     // less than MAX_FRAMES_RENDERING frames ago and we have not yet waited for its fence
     const bool need_wait = !use_previous_buffer
-        && is_frame_timestamp_in_flight(staging_buffer->frame_timestamp, context->frame_timestamp)
+        && is_frame_timestamp_in_flight(staging_buffer->frame_timestamp, state.frame_timestamp)
         && staging_buffer->scene_timestamp > last_waited_scene;
     const vk::Fence current_fence = context->next_fence;
 
@@ -466,7 +466,7 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
     cmd_buffer = context->prerender_cmd;
     if (!use_previous_buffer) {
         staging_buffer->scene_timestamp = current_scene_timestamp;
-        staging_buffer->frame_timestamp = context->frame_timestamp;
+        staging_buffer->frame_timestamp = state.frame_timestamp;
         staging_buffer->waiting_fence = current_fence;
         staging_buffer->used_so_far = 0;
 
@@ -548,8 +548,8 @@ bool VKTextureCache::init(const bool hashless_texture_cache, const fs::path &tex
 void VKTextureCache::select(size_t index, const SceGxmTexture &texture) {
     current_texture = &textures[index];
     is_texture_transfer_ready = false;
-    if (const VKContext *const context = reinterpret_cast<VKContext *>(state.context))
-        last_use_timestamp[index] = context->frame_timestamp;
+    if (state.context)
+        last_use_timestamp[index] = state.frame_timestamp;
 }
 
 static vk::Format linear_to_srgb(const vk::Format format) {

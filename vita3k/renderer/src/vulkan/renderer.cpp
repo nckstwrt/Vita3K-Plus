@@ -1493,7 +1493,9 @@ void VKState::cleanup() {
     gxp_ptr_map.clear();
     shaders_cache_hashs.clear();
     request_queue.reset();
+    frame_timestamp = 1;
     current_frame_idx = 1;
+    last_frame_waited = 0;
     last_scene_id = 0;
     shaders_count_compiled = 0;
     programs_count_pre_compiled = 0;
@@ -2690,13 +2692,13 @@ void VKState::report_device_loss(const char *where) {
     } catch (const std::exception &e) {
         LOG_CRITICAL("[DEVLOSS] VMA statistics failed: {}", e.what());
     }
-    if (VKContext *const vk_context = reinterpret_cast<VKContext *>(context)) {
+    if (context) {
         uint64_t waited = 0;
         {
-            const std::lock_guard<std::mutex> lock(vk_context->new_frame_mutex);
-            waited = vk_context->last_frame_waited;
+            const std::lock_guard<std::mutex> lock(new_frame_mutex);
+            waited = last_frame_waited;
         }
-        LOG_CRITICAL("[DEVLOSS] frame {} (texture frame {}), GPU confirmed frames up to {}, submissions {} with {} completed", vk_context->frame_timestamp, texture_cache.current_frame, waited,
+        LOG_CRITICAL("[DEVLOSS] frame {} (texture frame {}), GPU confirmed frames up to {}, submissions {} with {} completed", frame_timestamp, texture_cache.current_frame, waited,
             submit_serial, completed_serial.load(std::memory_order_relaxed));
     }
 }

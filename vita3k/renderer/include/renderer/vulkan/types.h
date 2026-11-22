@@ -136,7 +136,7 @@ struct FrameObject {
     vk::CommandPool prerender_pool;
 
     std::vector<vk::Fence> rendered_fences;
-    // equals to context.frame_timestamp when the frame object is used
+    // equals to state.frame_timestamp when the frame object is used
     uint64_t frame_timestamp;
 
     // there are at most 16 different textures for a given stage
@@ -221,11 +221,8 @@ struct NotificationRequest {
     SceGxmNotification notifications[2];
 };
 
-struct VKContext;
-
 struct FrameDoneRequest {
     uint64_t frame_timestamp;
-    VKContext *context;
 };
 
 struct SyncSignalRequest {
@@ -298,7 +295,6 @@ struct VKContext : public renderer::Context {
 
     MemState &mem;
 
-    uint64_t frame_timestamp = 1;
     uint64_t scene_timestamp = 1;
     std::vector<vk::CommandBuffer> cmdbuffers_to_submit = {};
 
@@ -479,11 +475,6 @@ struct VKContext : public renderer::Context {
     vk::RenderPassBeginInfo curr_renderpass_info;
     // only useful if shader interlock is enabled, to know if we need to transition
     bool last_draw_was_framebuffer_fetch;
-
-    // only used if memory mapping is enabled
-    std::mutex new_frame_mutex;
-    std::condition_variable new_frame_condv;
-    uint64_t last_frame_waited = 0;
 
     explicit VKContext(VKState &state, MemState &mem);
     // TODO: properly destroy the context

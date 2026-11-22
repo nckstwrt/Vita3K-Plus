@@ -850,8 +850,8 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
 
             // if this surface has not been rendered to for the last 60 frames, consider it is not safe not to render all shaders to it
             constexpr uint64_t big_delay_between_frames = 60;
-            state.pipeline_cache.can_use_deferred_compilation = context->frame_timestamp - info.last_frame_rendered < big_delay_between_frames;
-            info.last_frame_rendered = context->frame_timestamp;
+            state.pipeline_cache.can_use_deferred_compilation = state.frame_timestamp - info.last_frame_rendered < big_delay_between_frames;
+            info.last_frame_rendered = state.frame_timestamp;
             info.last_scene_rendered = context->scene_timestamp;
 
             if (vk_format == info.texture.format) {
@@ -888,7 +888,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         info_added.has_phase_view = false;
 
     color_surface_queue.set_as_mru(&info_added);
-    info_added.last_frame_rendered = context->frame_timestamp;
+    info_added.last_frame_rendered = state.frame_timestamp;
     info_added.last_scene_rendered = context->scene_timestamp;
     info_added.rendered_w = 0;
     info_added.rendered_h = 0;
@@ -1064,7 +1064,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
     if (!found)
         return std::nullopt;
 
-    if (*ite->second->dirty && ite->second->last_frame_rendered + 2 <= reinterpret_cast<VKContext *>(state.context)->frame_timestamp) {
+    if (*ite->second->dirty && ite->second->last_frame_rendered + 2 <= state.frame_timestamp) {
         return std::nullopt;
     }
 
@@ -1700,7 +1700,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surfaces_as_cu
     VKContext *context = reinterpret_cast<VKContext *>(state.context);
     for (const ColorSurfaceCacheInfo *face : faces) {
         // the game wrote this face with the CPU after rendering it
-        if (*face->dirty && face->last_frame_rendered + 2 <= context->frame_timestamp)
+        if (*face->dirty && face->last_frame_rendered + 2 <= state.frame_timestamp)
             return std::nullopt;
         if (face->texture.format != faces[0]->texture.format || face->texture.width != faces[0]->texture.width || face->texture.height != faces[0]->texture.height || face->swizzle != faces[0]->swizzle)
             return std::nullopt;
@@ -2005,7 +2005,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
         // this the most recently used depth-stencil surface
         ds_surface_queue.set_as_mru(cached_info);
         if (scene_context)
-            cached_info->last_attached_frame = scene_context->frame_timestamp;
+            cached_info->last_attached_frame = state.frame_timestamp;
 
         const bool need_remake = cached_info->texture.width < width
             || cached_info->texture.height < height
@@ -2090,7 +2090,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
     // update the lookup info
     ds_surface_queue.set_as_mru(cached_info);
     if (scene_context)
-        cached_info->last_attached_frame = scene_context->frame_timestamp;
+        cached_info->last_attached_frame = state.frame_timestamp;
     if (depth_stencil->depth_data)
         depth_address_lookup[depth_stencil->depth_data.address()] = cached_info;
     if (depth_stencil->stencil_data)
@@ -2564,7 +2564,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_as_rgba_alias(
         || cached_info.surface.get_format() != SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24
         || cached_info.multisample_mode != SCE_GXM_MULTISAMPLE_NONE
         || (!float_depth && depth_format != vk::Format::eD24UnormS8Uint)
-        || context->frame_timestamp - cached_info.last_attached_frame > DEPTH_ALIAS_MAX_AGE_FRAMES
+        || state.frame_timestamp - cached_info.last_attached_frame > DEPTH_ALIAS_MAX_AGE_FRAMES
         || width == 0 || height == 0
         || static_cast<uint64_t>(source_x) + width > cached_info.texture.width
         || static_cast<uint64_t>(source_y) + height > cached_info.texture.height
@@ -2896,7 +2896,7 @@ bool VKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
     auto &surface = *it->second;
     VKContext &context = *static_cast<VKContext *>(state.context);
     // a surface rendered frames ago is up to date in memory only if it was written back since or the CPU wrote over it
-    const bool stale = surface.last_frame_rendered + MAX_FRAMES_RENDERING <= context.frame_timestamp;
+    const bool stale = surface.last_frame_rendered + MAX_FRAMES_RENDERING <= state.frame_timestamp;
     const bool sync_stale = stale && surface.written_back_scene < surface.last_scene_rendered && !*surface.dirty && !has_newer_overlapping_surface(surface);
     const bool double_buffer_copy_back = DOUBLE_BUFFER_IMMEDIATE_COPY_BACK && state.mapping_method == MappingMethod::DoubleBuffer;
     const bool mirror_only = double_buffer_copy_back && surface.gpu_read_sync_only;
@@ -3086,9 +3086,8 @@ bool VKSurfaceCache::sync_surface_for_gpu_read(Address address, uint32_t size) {
             return false;
     }
 
-    VKContext &context = *static_cast<VKContext *>(state.context);
     // if the surface has not been rendered recently, its memory content is as up to date as it gets
-    if (surface.last_frame_rendered + MAX_FRAMES_RENDERING <= context.frame_timestamp)
+    if (surface.last_frame_rendered + MAX_FRAMES_RENDERING <= state.frame_timestamp)
         return false;
 
     // once need_surface_sync is set, the end-of-scene sync in perform_surface_sync keeps the
@@ -3117,13 +3116,12 @@ int VKSurfaceCache::sync_surfaces_for_cpu_read(MemState &mem, Address address, u
     if (!state.features.enable_memory_mapping || state.disable_surface_sync || !state.context)
         return 0;
 
-    const VKContext &context = *static_cast<VKContext *>(state.context);
     const uint64_t range_end = static_cast<uint64_t>(address) + size;
     std::vector<ColorSurfaceCacheInfo *> to_sync;
     for (const auto &[base, info] : color_address_lookup) {
         if (base >= range_end || static_cast<uint64_t>(base) + info->total_bytes <= address)
             continue;
-        const bool recent = info->last_frame_rendered + MAX_FRAMES_RENDERING > context.frame_timestamp;
+        const bool recent = info->last_frame_rendered + MAX_FRAMES_RENDERING > state.frame_timestamp;
         const bool cpu_newer = info->dirty && *info->dirty;
         if (recent && !cpu_newer)
             to_sync.push_back(info);
@@ -3641,7 +3639,7 @@ void VKSurfaceCache::note_cpu_write(const Address address) {
         return;
     ColorSurfaceCacheInfo &info = *std::prev(it)->second;
     if (info.data.address() + info.total_bytes > address)
-        info.last_frame_cpu_written = static_cast<VKContext *>(state.context)->frame_timestamp;
+        info.last_frame_cpu_written = state.frame_timestamp;
 }
 
 vk::ImageView VKSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t pitch, Viewport &viewport, PresentSurfaceInfo *present_info) {
@@ -3657,7 +3655,7 @@ vk::ImageView VKSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const 
         // they do not overlap
         return nullptr;
 
-    const uint64_t frame = static_cast<VKContext *>(state.context)->frame_timestamp;
+    const uint64_t frame = state.frame_timestamp;
     if ((*info.dirty || info.last_frame_cpu_written > info.last_frame_rendered) && info.last_frame_rendered + 2 <= frame)
         return nullptr;
 
