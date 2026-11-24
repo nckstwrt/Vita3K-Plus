@@ -448,6 +448,7 @@ void VKContext::start_recording(bool first_in_scene) {
     sync_depth_bias(*this);
     sync_point_line_width(*this, true);
     stencil_compare_mask_zeroed = false;
+    dynamic_depth_stencil_set = false;
     sync_stencil_func(*this, false);
     if (record.two_sided == SCE_GXM_TWO_SIDED_ENABLED) {
         sync_stencil_func(*this, true);
@@ -1289,6 +1290,7 @@ void VKContext::macrotile_replay_pass(const uint32_t pass) {
     sync_depth_bias(*this);
     sync_point_line_width(*this, true);
     stencil_compare_mask_zeroed = false;
+    dynamic_depth_stencil_set = false;
     sync_stencil_func(*this, false);
     if (record.two_sided == SCE_GXM_TWO_SIDED_ENABLED)
         sync_stencil_func(*this, true);

@@ -1084,6 +1084,10 @@ struct SceGxmContext {
     bool was_vert_default_uniform_reserved = false;
     bool was_frag_default_uniform_reserved = false;
 
+    // the colour surface of the scene an immediate context records for the first-draw prefetch
+    SceGxmColorSurface scene_color_surface{};
+    bool scene_color_known = false;
+
     explicit SceGxmContext(std::mutex &callback_lock_)
         : callback_lock(callback_lock_) {
     }
@@ -1870,6 +1874,8 @@ EXPORT(int, sceGxmBeginScene, SceGxmContext *context, uint32_t flags, const SceG
         color_surface_copy = new SceGxmColorSurface;
         *color_surface_copy = *colorSurface;
     }
+    context->scene_color_surface = colorSurface ? *colorSurface : SceGxmColorSurface{};
+    context->scene_color_known = true;
 
     if (depthStencil) {
         depth_stencil_surface_copy = new SceGxmDepthStencilSurface;
@@ -2530,6 +2536,28 @@ static void gxmSetUniformBuffers(renderer::State &state, GxmState &gxm, SceGxmCo
     }
 }
 
+static void prefetch_first_draw(EmuEnvState &emuenv, const SceGxmContext &context, const SceGxmVertexProgram &vertex_program, const SceGxmFragmentProgram &fragment_program, const SceGxmTexture *frag_textures, int frag_texture_count, const SceGxmTexture *state_textures) {
+    const std::shared_ptr<renderer::ProgramBinding> &fragment = fragment_program.renderer_binding;
+    const renderer::ProgramBinding *vertex = vertex_program.renderer_binding.get();
+    if (!fragment || !vertex || !fragment_program.renderer_data || fragment->last_draw_vertex.load(std::memory_order_relaxed) == vertex)
+        return;
+    fragment->last_draw_vertex.store(vertex, std::memory_order_relaxed);
+    std::array<SceGxmTextureFormat, SCE_GXM_MAX_TEXTURE_UNITS> formats;
+    formats.fill(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    const gxp::TextureInfo used = fragment_program.renderer_data->textures_used;
+    for (int unit = 0; unit < SCE_GXM_MAX_TEXTURE_UNITS; unit++) {
+        if (!used[unit])
+            continue;
+        const SceGxmTexture &texture = unit < frag_texture_count ? frag_textures[unit] : state_textures[unit];
+        const SceGxmTextureFormat format = gxm::get_format(texture);
+        // the renderer keeps the format of the texture before a paletted one without palette, which is not known here
+        if (gxm::is_paletted_format(gxm::get_base_format(format)) && texture.palette_addr == 0)
+            return;
+        formats[unit] = format;
+    }
+    renderer::prefetch_first_draw(*emuenv.renderer, vertex_program.renderer_binding, fragment, formats.data(), context.scene_color_known ? &context.scene_color_surface : nullptr);
+}
+
 static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, const SceUID thread_id, SceGxmContext *context, SceGxmPrimitiveType primType, SceGxmIndexFormat indexType, Ptr<const void> indexData, uint32_t indexCount, uint32_t instanceCount) {
     if (!context || !indexData)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
@@ -2618,6 +2646,7 @@ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, c
         if (frag_textures_sync[texture_index])
             renderer::set_texture(*emuenv.renderer, context->renderer.get(), texture_index, texture_index < frag_texture_count ? frag_textures[texture_index] : textures[texture_index]);
     }
+    prefetch_first_draw(emuenv, *context, gxm_vertex_program, gxm_fragment_program, frag_textures, frag_texture_count, textures.data());
 
     // Update vertex data. We should stores a copy of the data to pass it to GPU later, since another scene
     // may start to overwrite stuff when this scene is being processed in our queue (in case of OpenGL).
@@ -2776,6 +2805,7 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
         if (frag_textures_sync[texture_index])
             renderer::set_texture(*emuenv.renderer, context->renderer.get(), texture_index, texture_index < frag_texture_count ? frag_textures[texture_index] : context->state.textures[texture_index]);
     }
+    prefetch_first_draw(emuenv, *context, *vertex_program, *fragment_program, frag_textures, frag_texture_count, context->state.textures.data());
 
     size_t max_data_length[SCE_GXM_MAX_VERTEX_STREAMS] = {};
     std::uint32_t stream_used = 0;
@@ -4902,6 +4932,9 @@ EXPORT(int, sceGxmShaderPatcherCreateFragmentProgram, SceGxmShaderPatcher *shade
     if (cached != shaderPatcher->fragment_program_cache.end()) {
         ++cached->second.get(mem)->reference_count;
         *fragmentProgram = cached->second;
+        // the same fragment program can come with another vertex program
+        if (vertexProgram)
+            warm_program_pair(emuenv, *shaderPatcher, vertexProgram.address(), cached->second.get(mem)->renderer_binding);
         return 0;
     }
 

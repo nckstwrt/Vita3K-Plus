@@ -120,6 +120,55 @@ bool fetch_draw_stops_lrz_write(const VKState &state, const GxmRecordState &reco
         && (record.two_sided != SCE_GXM_TWO_SIDED_ENABLED || record.back_stencil_state_op.func == SCE_GXM_STENCIL_FUNC_ALWAYS);
 }
 
+vk::PipelineDepthStencilStateCreateInfo draw_depth_stencil_state(const VKState &state, const GxmRecordState &record, const SceGxmProgram &fragment_program) {
+    const auto op_state = [](const GxmStencilStateOp &op) {
+        return vk::StencilOpState{
+            .failOp = translate_stencil_op(op.stencil_fail),
+            .passOp = translate_stencil_op(op.depth_pass),
+            .depthFailOp = translate_stencil_op(op.depth_fail),
+            .compareOp = translate_stencil_func(op.func)
+        };
+    };
+    const bool two_sided = (record.two_sided == SCE_GXM_TWO_SIDED_ENABLED);
+    vk::PipelineDepthStencilStateCreateInfo ds_info{
+        .depthTestEnable = VK_TRUE,
+        .depthWriteEnable = (record.front_depth_write_mode == SCE_GXM_DEPTH_WRITE_ENABLED),
+        .depthCompareOp = translate_depth_func(record.front_depth_func),
+        .depthBoundsTestEnable = VK_FALSE,
+        .stencilTestEnable = VK_TRUE,
+        // GXM gives its front two-sided state to clockwise triangles
+        .front = op_state(two_sided ? record.back_stencil_state_op : record.front_stencil_state_op),
+        .back = op_state(record.front_stencil_state_op)
+    };
+    if (fetch_draw_stops_lrz_write(state, record, fragment_program)) {
+        ds_info.front.compareOp = vk::CompareOp::eEqual;
+        ds_info.front.failOp = vk::StencilOp::eKeep;
+    }
+    return ds_info;
+}
+
+void sync_dynamic_depth_stencil(VKContext &context, const SceGxmProgram &fragment_program) {
+    const vk::PipelineDepthStencilStateCreateInfo ds = draw_depth_stencil_state(context.state, context.record, fragment_program);
+    const vk::CullModeFlags cull = translate_cull_mode(context.record.cull_mode);
+    const VKContext::DynamicDepthStencil wanted{
+        .cull_mode = static_cast<VkCullModeFlags>(cull),
+        .depth_write = ds.depthWriteEnable,
+        .depth_compare = static_cast<uint32_t>(ds.depthCompareOp),
+        .stencil_ops = { static_cast<uint32_t>(ds.front.failOp), static_cast<uint32_t>(ds.front.passOp), static_cast<uint32_t>(ds.front.depthFailOp),
+            static_cast<uint32_t>(ds.front.compareOp), static_cast<uint32_t>(ds.back.failOp), static_cast<uint32_t>(ds.back.passOp),
+            static_cast<uint32_t>(ds.back.depthFailOp), static_cast<uint32_t>(ds.back.compareOp) }
+    };
+    if (context.dynamic_depth_stencil_set && wanted == context.dynamic_depth_stencil)
+        return;
+    context.render_cmd.setCullModeEXT(cull);
+    context.render_cmd.setDepthWriteEnableEXT(ds.depthWriteEnable);
+    context.render_cmd.setDepthCompareOpEXT(ds.depthCompareOp);
+    context.render_cmd.setStencilOpEXT(vk::StencilFaceFlagBits::eFront, ds.front.failOp, ds.front.passOp, ds.front.depthFailOp, ds.front.compareOp);
+    context.render_cmd.setStencilOpEXT(vk::StencilFaceFlagBits::eBack, ds.back.failOp, ds.back.passOp, ds.back.depthFailOp, ds.back.compareOp);
+    context.dynamic_depth_stencil = wanted;
+    context.dynamic_depth_stencil_set = true;
+}
+
 void sync_depth_bias(VKContext &context) {
     if (!context.is_recording)
         return;

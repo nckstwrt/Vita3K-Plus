@@ -23,6 +23,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <limits>
 #include <map>
 #include <memory>
@@ -36,7 +37,9 @@
 struct SceGxmProgram;
 struct SceGxmFragmentProgram;
 struct SceGxmVertexProgram;
+struct SceGxmColorSurface;
 enum SceGxmPrimitiveType : uint32_t;
+enum SceGxmTextureFormat : uint32_t;
 struct MemState;
 
 using Sha256Hash = std::array<uint8_t, 32>;
@@ -54,6 +57,7 @@ namespace vulkan {
 struct VKState;
 struct VKContext;
 struct CompileRequest;
+struct PipelineParts;
 
 using PipelineCompileQueue = moodycamel::BlockingConcurrentQueue<CompileRequest *>;
 
@@ -109,6 +113,8 @@ private:
     std::map<vk::Format, vk::RenderPass> render_passes_with_raw[2][2][2];
     // render passes used along shader interlock
     std::map<vk::Format, vk::RenderPass> shader_interlock_pass;
+    // the warm threads also retrieve render passes, for the scene of a first draw
+    std::mutex render_pass_mutex;
 
     // only used when accessing the shaders map
     std::mutex shaders_mutex;
@@ -120,14 +126,67 @@ private:
     // the driver can hand over a pipeline from its cache without compiling it (VK_EXT_pipeline_creation_cache_control)
     bool support_cache_only_creation = false;
 
-    // background compiles of the vertex/fragment pairs a game creates, so the driver cache already holds their
-    // shaders when the first draw needs a pipeline
-    struct WarmRequest {
-        std::shared_ptr<ProgramBinding> vertex;
-        std::shared_ptr<ProgramBinding> fragment;
-        uint64_t pair_key;
+    // graphics pipeline libraries (VK_EXT_graphics_pipeline_library)
+    bool use_pipeline_libraries = false;
+    enum LibraryPart : uint32_t {
+        LIBRARY_VERTEX_INPUT,
+        LIBRARY_PRE_RASTERIZATION,
+        LIBRARY_FRAGMENT_SHADER,
+        LIBRARY_FRAGMENT_OUTPUT,
+        LIBRARY_PART_COUNT
     };
-    moodycamel::BlockingConcurrentQueue<WarmRequest *> warm_queue;
+    std::mutex library_mutex;
+    std::condition_variable library_built;
+    std::array<unordered_map_stable<uint64_t, vk::Pipeline>, LIBRARY_PART_COUNT> libraries;
+    std::array<vk::PipelineLayout, 17> vertex_library_layouts{};
+    std::array<vk::PipelineLayout, 17> fragment_library_layouts{};
+    std::mutex render_pass_class_mutex;
+    std::map<uint64_t, uint64_t> render_pass_classes;
+    struct OptimizeRequest {
+        uint64_t key;
+        vk::Pipeline fast;
+        std::array<vk::Pipeline, LIBRARY_PART_COUNT> parts;
+        vk::PipelineLayout layout;
+        vk::RenderPass render_pass;
+        std::array<vk::DynamicState, 11> dynamic_states;
+        uint32_t dynamic_state_count;
+        Sha256Hash vertex_hash;
+        Sha256Hash fragment_hash;
+    };
+    moodycamel::BlockingConcurrentQueue<OptimizeRequest *> optimize_queue;
+    std::thread optimize_thread;
+    std::atomic<bool> optimize_stopping{ false };
+    struct OptimizedPipeline {
+        uint64_t key = 0;
+        vk::Pipeline fast;
+        vk::Pipeline optimized;
+    };
+    moodycamel::ConcurrentQueue<OptimizedPipeline> optimized_ready;
+    std::vector<vk::Pipeline> retired_pipelines;
+
+    vk::Pipeline link_pipeline(uint64_t key, SceGxmPrimitiveType type, vk::RenderPass render_pass, const ProgramBinding &vertex_program_binding, const ProgramBinding &fragment_program_binding, const GxmRecordState &record, bool has_color_surface_data, const shader::Hints &hints, bool has_casts, MemState &mem);
+    bool library_parts_ready(SceGxmPrimitiveType type, vk::RenderPass render_pass, const ProgramBinding &vertex_program_binding, const ProgramBinding &fragment_program_binding, const GxmRecordState &record, bool has_color_surface_data, const shader::Hints &hints, bool has_casts, MemState &mem);
+    std::array<uint64_t, LIBRARY_PART_COUNT> library_part_keys(const PipelineParts &parts, uint64_t pass_class);
+    bool build_library_parts(PipelineParts &parts, std::array<vk::Pipeline, LIBRARY_PART_COUNT> &part_pipelines, MemState &mem, bool from_warm, bool vertex_only, bool urgent = false);
+    vk::Pipeline library_part(LibraryPart part, uint64_t key, PipelineParts &parts, MemState &mem);
+    bool library_present(LibraryPart part, uint64_t key);
+    int library_state(LibraryPart part, uint64_t key);
+    uint64_t fragment_key_of(const PipelineParts &parts, uint64_t pass_class);
+    vk::Pipeline create_library_part(LibraryPart part, PipelineParts &parts, MemState &mem);
+    uint64_t render_pass_class(vk::RenderPass render_pass);
+    void optimize_thread_main();
+    void stop_optimize_thread();
+    void apply_optimized_pipelines();
+    std::atomic<int64_t> last_new_pipeline_ms{ 0 };
+
+    // background compiles of the vertex/fragment pairs a game creates, so the driver cache already holds their
+    // shaders when the first draw needs a pipeline.
+    struct WarmRequest;
+    moodycamel::ConcurrentQueue<WarmRequest *> warm_first_draws;
+    moodycamel::ConcurrentQueue<WarmRequest *> warm_created;
+    moodycamel::ConcurrentQueue<WarmRequest *> warm_versions;
+    moodycamel::BlockingConcurrentQueue<uint8_t> warm_signal;
+    void queue_warm(moodycamel::ConcurrentQueue<WarmRequest *> &queue, WarmRequest *request);
     std::vector<std::thread> warm_threads;
     std::atomic<bool> warm_enabled{ false };
     std::atomic<bool> warm_stopping{ false };
@@ -135,6 +194,8 @@ private:
     std::unordered_set<uint64_t> warm_pairs_requested;
     // pairs a draw created a pipeline for before their warm compile started
     std::unordered_set<uint64_t> pairs_drawn;
+    // pairs a first draw queued a request for
+    std::unordered_set<uint64_t> first_draw_pairs;
     vk::RenderPass warm_render_pass;
     vk::RenderPass warm_interlock_render_pass;
 
@@ -155,15 +216,40 @@ private:
     uint32_t draw_states_total = 0;
     // the states the warm threads use, guarded by warm_mutex
     std::vector<WarmState> warm_states;
+    std::map<uint64_t, std::pair<std::vector<uint8_t>, uint32_t>> draw_record_counts;
+    uint32_t warm_record_count = 0;
+    std::vector<uint8_t> warm_record;
+    void note_draw_record(const GxmRecordState &record);
     void note_draw_state(const WarmState &draw_state);
+    WarmState first_draw_state(const WarmRequest &request);
     void warm_thread(MemState &mem);
     void warm_pair(const WarmRequest &request, MemState &mem);
     void stop_warm_threads();
     bool codegen_ignores_draw_hints(const SceGxmProgram &program, bool is_vertex, const shader::Hints &hints);
     bool shader_available(const SceGxmProgram &program, const Sha256Hash &base_hash, bool is_vertex, const shader::Hints &hints);
 
-    // in async mode, true when skipping the draw while its pipeline compiles could leave a glitch outlasting the frame
-    bool must_not_skip_draw(const GxmRecordState &record, bool consider_for_async) const;
+    struct FormatVersions {
+        int32_t units = -1;
+        bool analysing = false;
+        std::set<uint64_t> queued_states;
+        std::map<uint64_t, vk::ShaderModule> modules;
+    };
+    std::mutex versions_mutex;
+    std::condition_variable versions_analysed;
+    std::map<Sha256Hash, FormatVersions> format_versions;
+    std::array<std::array<std::atomic<uint32_t>, 2>, 16> unit_class_counts{};
+    std::set<Sha256Hash> format_independent;
+    bool fragment_codegen_independent(const SceGxmProgram &program, const Sha256Hash &base_hash, const shader::Hints &hints);
+    void queue_format_analysis(const WarmRequest &request, const PipelineParts &parts, const WarmState &warm_state);
+    void analyse_format_versions(const WarmRequest &request, MemState &mem);
+    void build_format_version(const WarmRequest &request, MemState &mem);
+    void write_adopted_shader(const WarmRequest &request);
+    bool warm_parts(PipelineParts &parts, const WarmRequest &request, const SceGxmTextureFormat *formats, MemState &mem);
+    int32_t format_units(const ProgramBinding &fragment, const Sha256Hash &shader_key, const shader::Hints &hints);
+    vk::ShaderModule version_module(const ProgramBinding &fragment, const Sha256Hash &shader_key, uint64_t signature, const shader::Hints &hints);
+    void build_version_part(const ProgramBinding &fragment, PipelineParts &parts, uint64_t signature, MemState &mem);
+    void adopt_format_version(PipelineParts &parts, uint64_t pass_class, uint64_t real_key, MemState &mem, bool wait);
+    bool adopt_version_code(const Sha256Hash &shader_key, uint64_t signature, const PipelineParts &parts);
 
     // the periodic save runs on its own thread
     std::thread save_thread;
@@ -206,6 +292,8 @@ private:
     // each pipeline compiler thread uses this function as its entrypoint
     void compiler_thread(MemState &mem);
 
+    // fills everything a pipeline is created from false when a cache-only request finds a shader not translated yet
+    bool build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveType type, vk::RenderPass render_pass, const ProgramBinding &vertex_program_binding, const ProgramBinding &fragment_program_binding, const GxmRecordState &record, bool has_color_surface_data, const shader::Hints &hints, bool has_casts, MemState &mem, bool cache_only, bool retrieve_modules);
     // cache_only: return the pipeline only if the driver has it cached
     vk::Pipeline compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const ProgramBinding &vertex_program_binding, const ProgramBinding &fragment_program_binding, const GxmRecordState &record, bool has_color_surface_data, const shader::Hints &hints, bool has_casts, MemState &mem, bool cache_only = false);
 
@@ -239,6 +327,8 @@ public:
     void save_pipeline_cache_async();
     // queue a background compile of a vertex/fragment pair the game has just created
     void warm_program_pair(const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment);
+    // when the game has just issued the first draw of a vertex/fragment program pair
+    void prefetch_first_draw(const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment, const SceGxmTextureFormat *fragment_formats, const SceGxmColorSurface *color_surface);
 
     vk::RenderPass retrieve_render_pass(vk::Format format, bool depth_load, bool stencil_load, bool force_store, bool is_color_transient, bool no_color = false, bool has_raw_attachment = false);
     vk::Pipeline retrieve_pipeline(VKContext &context, SceGxmPrimitiveType &type, bool consider_for_async, MemState &mem, bool vertex_store_pass = false);

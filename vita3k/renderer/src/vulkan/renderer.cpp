@@ -766,6 +766,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         bool support_external_memory = false;
         bool support_shader_interlock = false;
         bool support_float_controls = false;
+        bool support_pipeline_library = false;
+        bool support_extended_dynamic_state = false;
         const std::map<std::string_view, bool *> optional_extensions = {
             { vk::KHRGetMemoryRequirements2ExtensionName, &temp_bool },
             // can be used by vma to improve performance
@@ -788,6 +790,10 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             { vk::EXTFragmentShaderInterlockExtensionName, &support_shader_interlock },
             // lets a pipeline be requested from the driver cache without compiling it
             { vk::EXTPipelineCreationCacheControlExtensionName, &support_pipeline_cache_control },
+            // pipelines linked from parts compiled once each
+            { VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, &support_pipeline_library },
+            { VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, &support_graphics_pipeline_library },
+            { VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, &support_extended_dynamic_state },
 #ifdef __APPLE__
             // Needed to create the MoltenVK device
             { vk::KHRPortabilitySubsetExtensionName, &temp_bool },
@@ -951,6 +957,23 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             support_pipeline_cache_control = static_cast<bool>(props.get<vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT>().pipelineCreationCacheControl);
         }
 
+        support_graphics_pipeline_library &= support_pipeline_library && has_features2_khr && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceProperties2KHR != nullptr;
+        if (support_graphics_pipeline_library) {
+            auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+            support_graphics_pipeline_library = static_cast<bool>(props.get<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>().graphicsPipelineLibrary);
+        }
+        if (support_graphics_pipeline_library) {
+            const auto library_props = physical_device.getProperties2KHR<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
+            const vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT &library = library_props.get<vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
+            graphics_pipeline_library_fast_linking = static_cast<bool>(library.graphicsPipelineLibraryFastLinking);
+        }
+        support_extended_dynamic_state &= support_graphics_pipeline_library && has_features2_khr;
+        if (support_extended_dynamic_state) {
+            auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
+            support_extended_dynamic_state = static_cast<bool>(props.get<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>().extendedDynamicState);
+        }
+        dynamic_depth_stencil = support_extended_dynamic_state;
+
         support_device_fault &= has_features2_khr;
         if (support_device_fault) {
             auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFaultFeaturesEXT>();
@@ -990,7 +1013,9 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT,
             vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
             vk::PhysicalDeviceFaultFeaturesEXT,
-            vk::PhysicalDeviceAddressBindingReportFeaturesEXT>
+            vk::PhysicalDeviceAddressBindingReportFeaturesEXT,
+            vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT,
+            vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>
             device_info{
                 vk::DeviceCreateInfo{
                     .pEnabledFeatures = &enabled_features },
@@ -1010,7 +1035,11 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
                 vk::PhysicalDeviceFaultFeaturesEXT{
                     .deviceFault = VK_TRUE },
                 vk::PhysicalDeviceAddressBindingReportFeaturesEXT{
-                    .reportAddressBinding = VK_TRUE }
+                    .reportAddressBinding = VK_TRUE },
+                vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{
+                    .graphicsPipelineLibrary = VK_TRUE },
+                vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT{
+                    .extendedDynamicState = VK_TRUE }
             };
         device_info.get().setQueueCreateInfos(queue_infos);
         device_info.get().setPEnabledExtensionNames(device_extensions);
@@ -1038,6 +1067,12 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
 
         if (!support_address_binding_report)
             device_info.unlink<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>();
+
+        if (!support_graphics_pipeline_library)
+            device_info.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+
+        if (!support_extended_dynamic_state)
+            device_info.unlink<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
 
         try {
             device = physical_device.createDevice(device_info.get());

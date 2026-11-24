@@ -191,6 +191,10 @@ struct VKState : public renderer::State {
     bool support_rasterized_order_access = false;
     // VK_EXT_pipeline_creation_cache_control (a pipeline can be requested from the driver cache without compiling it)
     bool support_pipeline_cache_control = false;
+    // VK_EXT_graphics_pipeline_library (pipelines linked from parts compiled once each)
+    bool support_graphics_pipeline_library = false;
+    bool graphics_pipeline_library_fast_linking = false;
+    bool dynamic_depth_stencil = false;
     bool support_device_fault = false;
     bool support_address_binding_report = false;
     vk::DebugUtilsMessengerEXT address_binding_messenger{};

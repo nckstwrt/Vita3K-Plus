@@ -25,6 +25,7 @@
 #include <util/hash.h>
 
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <map>
 #include <memory>
@@ -219,6 +220,7 @@ struct ProgramBinding {
     std::vector<SceGxmVertexAttribute> attributes;
     uint64_t key_hash = 0;
     bool is_maskupdate = false;
+    std::atomic<const ProgramBinding *> last_draw_vertex{ nullptr };
 
     const SceGxmProgram *program() const {
         return reinterpret_cast<const SceGxmProgram *>(gxp.data());

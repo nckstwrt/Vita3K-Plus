@@ -394,6 +394,15 @@ struct VKContext : public renderer::Context {
     bool refresh_pipeline = false;
     bool pipeline_stops_lrz_write = false;
     bool stencil_compare_mask_zeroed = false;
+    struct DynamicDepthStencil {
+        uint32_t cull_mode = 0;
+        uint32_t depth_write = 0;
+        uint32_t depth_compare = 0;
+        std::array<uint32_t, 8> stencil_ops{};
+        bool operator==(const DynamicDepthStencil &) const = default;
+    };
+    DynamicDepthStencil dynamic_depth_stencil;
+    bool dynamic_depth_stencil_set = false;
     bool is_first_scene_draw = false;
     uint32_t vertex_store_draws = 0;
     uint64_t pass_vertices = 0;

@@ -386,6 +386,11 @@ void warm_pipeline(State &state, const std::shared_ptr<ProgramBinding> &vertex, 
         dynamic_cast<vulkan::VKState &>(state).pipeline_cache.warm_program_pair(vertex, fragment);
 }
 
+void prefetch_first_draw(State &state, const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment, const SceGxmTextureFormat *fragment_formats, const SceGxmColorSurface *color_surface) {
+    if (state.current_backend == Backend::Vulkan)
+        dynamic_cast<vulkan::VKState &>(state).pipeline_cache.prefetch_first_draw(vertex, fragment, fragment_formats, color_surface);
+}
+
 bool create(std::unique_ptr<VertexProgram> &vp, State &state, const SceGxmProgram &program, GXPPtrMap &gxp_ptr_map, const std::vector<SceGxmVertexAttribute> &attributes) {
     switch (state.current_backend) {
     case Backend::OpenGL:

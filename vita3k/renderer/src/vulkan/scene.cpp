@@ -695,7 +695,10 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         // We don't want to defer cases where we draw a whole quad over the screen as these draws could be necessary
         // to be able to see anything
         bool can_be_whole_quad = instance_count == 1 && count <= 6;
-        vk::Pipeline new_pipeline = context.state.pipeline_cache.retrieve_pipeline(context, type, !can_be_whole_quad, mem);
+        // nor draws whose shaders write memory: later passes read what they write
+        const bool writes_memory = vertex_stores || (fragment_program_gxp.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE)
+            || (context.record.vertex_program_binding->program()->program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE);
+        vk::Pipeline new_pipeline = context.state.pipeline_cache.retrieve_pipeline(context, type, !can_be_whole_quad && !writes_memory, mem);
         context.vertex_store_pipeline = vertex_stores ? context.state.pipeline_cache.retrieve_pipeline(context, type, false, mem, true) : vk::Pipeline{};
         context.pipeline_stops_lrz_write = fetch_draw_stops_lrz_write(context.state, context.record, fragment_program_gxp);
 
@@ -710,6 +713,9 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     // can happen with asynchronous pipeline compilation
     if (context.current_pipeline == nullptr)
         return;
+
+    if (context.state.dynamic_depth_stencil)
+        sync_dynamic_depth_stencil(context, fragment_program_gxp);
 
     if (context.render_target->has_macroblock_sync && context.ignore_macroblock) {
         int32_t x0, y0, x1, y1;
