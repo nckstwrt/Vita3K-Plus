@@ -545,8 +545,8 @@ static SceInt32 SafeMemory(EmuEnvState &emuenv, void *buf, SceSize bufSize, SceO
         close_file(emuenv.io, fd, export_name);
     }
 
-    if ((fd < 0) || save) {
-        // When safe mem no exist or in save mode, write it with set buffer inside data
+    if (save) {
+        // In save mode write it with set buffer inside data
         const auto fd = open_file(emuenv.io, safe_mem_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
         memcpy(&safe_mem[offset], buf, bufSize);
         write_file(fd, safe_mem.data(), SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE, emuenv.io, export_name);
@@ -563,10 +563,9 @@ EXPORT(SceInt32, sceAppUtilLoadSafeMemory, void *buf, SceSize bufSize, SceOff of
     if (!buf || (offset + bufSize > SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE))
         return RET_ERROR(SCE_APPUTIL_ERROR_PARAMETER);
 
-    const auto res = SafeMemory(emuenv, buf, bufSize, offset, export_name, false);
+    SafeMemory(emuenv, buf, bufSize, offset, export_name, false);
 
-    // Load can return 0 when file no exist
-    return res > 0 ? bufSize : 0;
+    return bufSize;
 }
 
 EXPORT(SceInt32, sceAppUtilSaveSafeMemory, const void *buf, SceSize bufSize, SceOff offset) {

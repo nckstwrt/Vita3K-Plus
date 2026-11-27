@@ -136,6 +136,7 @@ private:
     std::string m_last_message;
 
     void build_message_dialog(DialogState &dialog);
+    void place_message_label(const DialogState &dialog);
     void build_savedata_dialog(DialogState &dialog, int date_format);
     void build_savedata_list(DialogState &dialog, int date_format);
     void build_savedata_fixed(DialogState &dialog, int date_format);

@@ -483,7 +483,8 @@ bool USSETranslatorVisitor::vpck(
     inst.opr.src1.swizzle = SWIZZLE_CHANNEL_4_CAST(comp_sel_0, comp_sel_1, comp_sel_2, comp_sel_3);
 
     // For some occasions the swizzle needs to cycle from the first components to the first bit that was on in the dest mask.
-    bool no_swizzle_cycle_to_mask = (is_float_data_type(inst.opr.src1.type) && is_float_data_type(inst.opr.dest.type))
+    const bool c10_to_c10 = inst.opr.src1.type == DataType::C10 && inst.opr.dest.type == DataType::C10;
+    bool no_swizzle_cycle_to_mask = (is_float_data_type(inst.opr.src1.type) && is_float_data_type(inst.opr.dest.type) && !c10_to_c10)
         || (scale && ((inst.opr.src1.type == DataType::UINT8) || (inst.opr.dest.type == DataType::UINT8)));
 
     bool should_use_src2 = false;

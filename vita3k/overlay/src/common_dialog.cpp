@@ -358,6 +358,7 @@ bool common_dialog_overlay::poll_dialog(DialogState &dialog, int date_format, in
         if (dialog.msg.message != m_last_message) {
             m_last_message = dialog.msg.message;
             m_message_label.set_text(m_last_message);
+            place_message_label(dialog);
         }
     } else if (m_active_type == SAVEDATA_DIALOG && !m_savedata_list_mode) {
         if (dialog.savedata.msg != m_last_message) {
@@ -566,6 +567,32 @@ void common_dialog_overlay::update_progress(DialogState &dialog, bool is_savedat
     }
 }
 
+void common_dialog_overlay::place_message_label(const DialogState &dialog) {
+    const auto &msg = dialog.msg;
+    const int card_x = (k_vw - k_card_w) / 2;
+    const int card_y = (k_vh - k_card_h) / 2;
+    const uint16_t label_w = static_cast<uint16_t>(k_card_w - k_margin * 4);
+
+    const int area_top = card_y + k_margin;
+    int area_bottom = card_y + k_card_h - k_margin;
+    if (msg.btn_num > 0)
+        area_bottom = card_y + k_card_h - 50 - k_margin;
+    if (msg.has_progress_bar)
+        area_bottom = std::min(area_bottom, card_y + k_card_h * 2 / 3 - k_progress_h - k_margin);
+
+    m_message_label.set_size(label_w, static_cast<uint16_t>(k_card_h / 3));
+    uint16_t text_w = 0;
+    uint16_t text_h = 0;
+    m_message_label.measure_text(text_w, text_h);
+
+    int label_y = card_y + k_card_h / 2 - 40;
+    if (label_y + text_h > area_bottom)
+        label_y = area_top + std::max(0, (area_bottom - area_top - text_h) / 2);
+
+    m_message_label.set_pos(static_cast<int16_t>(card_x + k_margin * 2), static_cast<int16_t>(label_y + k_text_voffset));
+    m_message_label.set_size(label_w, std::max<uint16_t>(text_h, static_cast<uint16_t>(k_card_h / 3)));
+}
+
 void common_dialog_overlay::build_message_dialog(DialogState &dialog) {
     auto &msg = dialog.msg;
     m_last_message = msg.message;
@@ -583,10 +610,7 @@ void common_dialog_overlay::build_message_dialog(DialogState &dialog) {
     m_message_label.set_wrap_text(true);
     m_message_label.fore_color = k_color_text;
     m_message_label.back_color = { 0.f, 0.f, 0.f, 0.f };
-    m_message_label.set_pos(static_cast<int16_t>(card_x + k_margin * 2),
-        static_cast<int16_t>(card_y + k_card_h / 2 - 40 + k_text_voffset));
-    m_message_label.set_size(static_cast<uint16_t>(k_card_w - k_margin * 4),
-        static_cast<uint16_t>(k_card_h / 3));
+    place_message_label(dialog);
 
     m_has_progress_bar = msg.has_progress_bar;
     if (m_has_progress_bar) {

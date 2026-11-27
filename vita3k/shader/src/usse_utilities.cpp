@@ -1603,7 +1603,7 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
         spv::Id vec_comp_type = utils::unwrap_type(b, b.getTypeId(source));
         int source_value_taken_count = 0;
         int last_swizz_on = 4;
-        if (dest.type == DataType::F16 || raw_f16_lanes) {
+        if (dest.type == DataType::F16 || dest.type == DataType::C10 || raw_f16_lanes) {
             if (!dest_mask)
                 return;
             while (!(dest_mask & (1 << (last_swizz_on - 1))))

@@ -173,8 +173,10 @@ EXPORT(int, _sceRtcGetLastReincarnatedTick) {
     return UNIMPLEMENTED();
 }
 
+static constexpr uint64_t ACCUMULATIVE_TIME_START = RTC_OFFSET + 1324080000ULL * VITA_CLOCKS_PER_SEC; // 2011-12-17 00:00 UTC
+
 EXPORT(SceULong64, sceRtcGetAccumulativeTime) {
     TRACY_FUNC(sceRtcGetAccumulativeTime);
-    STUBBED("sceRtcGetAccumulativeTime");
-    return rtc_get_ticks(emuenv.kernel.base_tick.tick);
+    const uint64_t now = rtc_get_ticks(emuenv.kernel.base_tick.tick);
+    return now > ACCUMULATIVE_TIME_START ? now - ACCUMULATIVE_TIME_START : 0;
 }
