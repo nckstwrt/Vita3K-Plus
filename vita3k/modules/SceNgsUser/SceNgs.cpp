@@ -322,7 +322,7 @@ EXPORT(int, sceNgsRackGetRequiredMemorySize, ngs::System *system, SceNgsRackDesc
         || description->max_patches_per_input < 0 || description->patches_per_output < 0) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
-    *size = ngs::Rack::get_required_memspace_size(emuenv.mem, description);
+    *size = ngs::Rack::get_firmware_memspace_size(emuenv.mem, description, system->granularity);
     return 0;
 }
 
@@ -353,11 +353,12 @@ EXPORT(SceUInt32, sceNgsRackInit, ngs::System *system, SceNgsBufferInfo *info, c
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
 
-    if (!ngs::init_rack(emuenv.ngs, emuenv.mem, system, info, description)) {
+    const Ptr<ngs::Rack> handle = ngs::init_rack(emuenv.ngs, emuenv.mem, system, description);
+    if (!handle) {
         return RET_ERROR(SCE_NGS_ERROR);
     }
 
-    *rack = info->data.cast<ngs::Rack>();
+    *rack = handle;
     return SCE_NGS_OK;
 }
 

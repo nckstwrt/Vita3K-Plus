@@ -26,6 +26,9 @@
 
 #include <util/vector_utils.h>
 
+#include <array>
+#include <cstring>
+
 namespace ngs {
 Rack::Rack(System *mama, const Ptr<void> memspace, const uint32_t memspace_size)
     : MempoolObject(memspace, memspace_size)
@@ -365,13 +368,50 @@ uint32_t System::get_required_memspace_size(SceNgsSystemInitParams *parameters) 
     return sizeof(System);
 }
 
-uint32_t Rack::get_required_memspace_size(MemState &mem, SceNgsRackDescription *description) {
+uint32_t Rack::get_required_memspace_size(MemState &mem, const SceNgsRackDescription *description) {
     uint32_t buffer_size = 0;
     if (description->definition)
         // multiply by 2 because there are 2 copies of each buffer
         buffer_size = 2 * get_voice_definition_size(description->definition.get(mem));
 
     return sizeof(ngs::Rack) + description->voice_count * (sizeof(ngs::Voice) + buffer_size + description->patches_per_output * description->definition.get(mem)->output_count * sizeof(ngs::Patch));
+}
+
+uint32_t Rack::get_firmware_memspace_size(MemState &mem, const SceNgsRackDescription *description, const int32_t granularity) {
+    struct PerVoice {
+        uint16_t mono;
+        uint16_t stereo;
+        uint8_t outputs;
+    };
+    static constexpr std::array<PerVoice, static_cast<size_t>(BussType::BUSS_MAX)> per_voice_size{ {
+        { 48, 48, 0 }, // BUSS_MASTER (plus 2 bytes per channel and sample)
+        { 104, 104, 1 }, // BUSS_COMPRESSOR
+        { 104, 104, 1 }, // BUSS_SIDE_CHAIN_COMPRESSOR
+        { 176, 304, 1 }, // BUSS_DELAY
+        { 80, 80, 1 }, // BUSS_DISTORTION
+        { 140, 140, 1 }, // BUSS_ENVELOPE
+        { 136, 224, 1 }, // BUSS_EQUALIZATION
+        { 48, 48, 1 }, // BUSS_MIXER
+        { 64, 64, 1 }, // BUSS_PAUSER
+        { 60, 60, 1 }, // BUSS_PITCH_SHIFT
+        { 124, 124, 1 }, // BUSS_REVERB
+        { 276, 276, 2 }, // BUSS_SAS_EMULATION
+        { 436, 580, 2 }, // BUSS_SIMPLE
+        { 816, 1256, 4 }, // BUSS_ATRAC9
+        { 448, 592, 2 }, // BUSS_SIMPLE_ATRAC9
+        { 440, 556, 2 }, // BUSS_SCREAM
+        { 452, 568, 2 }, // BUSS_SCREAM_ATRAC9
+        { 804, 1244, 4 }, // BUSS_NORMAL_PLAYER
+    } };
+    const VoiceDefinition *definition = description->definition.get(mem);
+    const PerVoice &entry = per_voice_size[static_cast<size_t>(definition->type)];
+    const uint32_t channels = description->channels_per_voice == 2 ? 2 : 1;
+    uint32_t per_voice = channels == 2 ? entry.stereo : entry.mono;
+    if (definition->type == BussType::BUSS_MASTER)
+        per_voice += 2 * channels * granularity;
+    per_voice += description->patches_per_output * entry.outputs * (24 + 8 * channels);
+
+    return align(896 + description->voice_count * per_voice, 256);
 }
 
 bool init(State &ngs, MemState &mem) {
@@ -423,6 +463,7 @@ void release_system(State &ngs, MemState &mem, System *system) {
         const Address rack_memspace = rack->memspace.address();
         rack->~Rack();
         unpin_from_arena(mem, rack_memspace);
+        free(mem, rack_memspace);
     }
 
     system->racks.clear();
@@ -433,14 +474,19 @@ void release_system(State &ngs, MemState &mem, System *system) {
     unpin_from_arena(mem, memspace);
 }
 
-bool init_rack(State &ngs, MemState &mem, System *system, SceNgsBufferInfo *init_info, const SceNgsRackDescription *description) {
-    pin_to_arena(mem, init_info->data.address(), init_info->size);
-    Rack *rack = init_info->data.cast<Rack>().get(mem);
-    rack = new (rack) Rack(system, init_info->data, init_info->size);
+Ptr<Rack> init_rack(State &ngs, MemState &mem, System *system, const SceNgsRackDescription *description) {
+    const uint32_t size = Rack::get_required_memspace_size(mem, description);
+    const Address memspace = alloc(mem, size, "NGS rack");
+    if (!memspace)
+        return {};
+    std::memset(Ptr<uint8_t>(memspace).get(mem), 0, size);
+    pin_to_arena(mem, memspace, size);
+    Rack *rack = Ptr<Rack>(memspace).get(mem);
+    rack = new (rack) Rack(system, Ptr<void>(memspace), size);
 
     // Alloc first block for Rack
     if (!rack->alloc<Rack>()) {
-        return false;
+        return {};
     }
 
     if (description->definition)
@@ -463,7 +509,7 @@ bool init_rack(State &ngs, MemState &mem, System *system, SceNgsBufferInfo *init
         voice = rack->alloc<Voice>();
 
         if (!voice) {
-            return false;
+            return {};
         }
 
         Voice *v = voice.get(mem);
@@ -486,7 +532,7 @@ bool init_rack(State &ngs, MemState &mem, System *system, SceNgsBufferInfo *init
 
     system->racks.push_back(rack);
 
-    return true;
+    return Ptr<Rack>(memspace);
 }
 
 void release_rack(State &ngs, MemState &mem, System *system, Rack *rack) {
@@ -552,6 +598,7 @@ void release_rack(State &ngs, MemState &mem, System *system, Rack *rack) {
     const Address memspace = rack->memspace.address();
     rack->~Rack();
     unpin_from_arena(mem, memspace);
+    free(mem, memspace);
 }
 
 Ptr<VoiceDefinition> get_voice_definition(State &ngs, MemState &mem, ngs::BussType type) {

@@ -337,7 +337,8 @@ struct Rack : public MempoolObject {
     explicit Rack(System *mama, const Ptr<void> memspace, const uint32_t memspace_size);
 
     SceNgsCallbackInfo release_callback_info(const MemState &mem);
-    static uint32_t get_required_memspace_size(MemState &mem, SceNgsRackDescription *description);
+    static uint32_t get_required_memspace_size(MemState &mem, const SceNgsRackDescription *description);
+    static uint32_t get_firmware_memspace_size(MemState &mem, const SceNgsRackDescription *description, int32_t granularity);
 };
 
 struct System : public MempoolObject {
@@ -358,7 +359,7 @@ inline constexpr bool default_patch_volume_is_unity = true;
 
 bool init_system(State &ngs, MemState &mem, SceNgsSystemInitParams *parameters, Ptr<void> memspace, const uint32_t memspace_size);
 void release_system(State &ngs, MemState &mem, System *system);
-bool init_rack(State &ngs, MemState &mem, System *system, SceNgsBufferInfo *init_info, const SceNgsRackDescription *description);
+Ptr<Rack> init_rack(State &ngs, MemState &mem, System *system, const SceNgsRackDescription *description);
 void release_rack(State &ngs, MemState &mem, System *system, Rack *rack);
 void invoke_callback(KernelState &kernel, const MemState &mem, const SceUID thread_id, Ptr<void> callback, const SceNgsCallbackInfo &info);
 
