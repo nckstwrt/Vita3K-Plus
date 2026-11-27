@@ -68,6 +68,8 @@ struct CPUInterface {
 
     virtual void clear_exclusive() = 0;
 
+    virtual void prepare_reuse() = 0;
+
     virtual std::size_t processor_id() const {
         return 0;
     }

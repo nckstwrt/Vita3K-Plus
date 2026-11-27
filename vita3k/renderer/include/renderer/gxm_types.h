@@ -294,6 +294,8 @@ struct SceGxmFragmentProgram {
     bool is_maskupdate;
     std::shared_ptr<renderer::FragmentProgram> renderer_data;
     std::shared_ptr<renderer::ProgramBinding> renderer_binding;
+    Address usse_code = 0;
+    uint32_t creation_serial = 0;
 };
 
 struct SceGxmNotification {
@@ -305,6 +307,9 @@ struct SceGxmRegisteredProgram {
     // TODO This is an opaque type.
     Ptr<const SceGxmProgram> program;
     Address self = 0;
+    Address literal_buffer = 0;
+    Address scratch_buffer = 0;
+    Address thread_buffer = 0;
 };
 
 typedef Ptr<SceGxmRegisteredProgram> SceGxmShaderPatcherId;
@@ -346,6 +351,8 @@ struct SceGxmVertexProgram {
     uint64_t key_hash;
     // only necessary with async compilation
     std::atomic<uint32_t> compile_threads_on = 0;
+    Address usse_code = 0;
+    uint32_t creation_serial = 0;
 };
 
 struct SceGxmPrecomputedDraw {

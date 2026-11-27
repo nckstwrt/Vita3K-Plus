@@ -120,7 +120,8 @@ int ThreadState::init(const char *name, Ptr<const void> entry_point, int init_pr
     this->name = name;
     this->entry_point = entry_point.address();
 
-    int core_num = kernel.corenum_allocator.new_corenum();
+    CPUState *const pooled_cpu = cpu_pool_take(kernel, this->entry_point, this->name);
+    int core_num = pooled_cpu ? static_cast<int>(get_processor_id(*pooled_cpu)) : kernel.corenum_allocator.new_corenum();
     if (core_num < 0) {
         LOG_ERROR("Out of core number to allocate, use 0");
         core_num = 0;
@@ -137,10 +138,18 @@ int ThreadState::init(const char *name, Ptr<const void> entry_point, int init_pr
     start_tick = rtc_get_ticks(kernel.base_tick.tick);
     last_vblank_waited = 0;
 
-    cpu = init_cpu(kernel.cpu_opt, id, static_cast<std::size_t>(core_num), mem);
-    if (!cpu) {
-        return SCE_KERNEL_ERROR_ERROR;
+    if (pooled_cpu) {
+        reuse_cpu(*pooled_cpu, id);
+        cpu = CPUStatePtr(pooled_cpu, [](CPUState *) {});
+    } else {
+        cpu = init_cpu(kernel.cpu_opt, id, static_cast<std::size_t>(core_num), mem);
+        if (!cpu) {
+            return SCE_KERNEL_ERROR_ERROR;
+        }
     }
+    cpu.get_deleter() = [pool = kernel.cpu_pool, entry = this->entry_point, thread_name = this->name](CPUState *state) {
+        cpu_pool_retire(pool, state, entry, thread_name);
+    };
     cpu->on_guest_breakpoint = [this](uint32_t pc) { report_guest_breakpoint(pc); };
     if (kernel.debugger.watch_code) {
         set_log_code(*cpu, true);
@@ -1328,6 +1337,109 @@ void ThreadState::release_held_starter(const char *export_name) {
     while (gate_now_ns() - start < START_PREEMPT_FILE_WAIT_NS && starter->hle_enters.load(std::memory_order_acquire) < returns_before + 2
         && starter->status == ThreadStatus::run && !starter->is_delete_requested() && !leave_requested() && !exit_requested)
         std::this_thread::yield();
+}
+
+constexpr size_t CPU_POOL_MAX = 8;
+
+// The CPUs of exited threads with the code their JITs compiled handed to new threads so that these do not start from an empty code cache
+struct CpuPool {
+    struct Entry {
+        CPUState *cpu = nullptr;
+        Address entry = 0;
+        std::string name;
+    };
+    std::mutex mutex;
+    std::vector<Entry> entries;
+    KernelState *kernel = nullptr;
+    bool open = false;
+};
+
+void cpu_pool_open(KernelState &kernel) {
+    if (!kernel.cpu_pool)
+        kernel.cpu_pool = std::make_shared<CpuPool>();
+    CpuPool &pool = *kernel.cpu_pool;
+    const std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.kernel = &kernel;
+    pool.open = true;
+}
+
+void cpu_pool_close(KernelState &kernel) {
+    if (!kernel.cpu_pool)
+        return;
+    CpuPool &pool = *kernel.cpu_pool;
+    std::vector<CPUState *> drop;
+    {
+        const std::lock_guard<std::mutex> lock(pool.mutex);
+        for (const CpuPool::Entry &e : pool.entries) {
+            if (pool.kernel)
+                pool.kernel->corenum_allocator.free_corenum(static_cast<int>(get_processor_id(*e.cpu)));
+            drop.push_back(e.cpu);
+        }
+        pool.entries.clear();
+        pool.open = false;
+        pool.kernel = nullptr;
+    }
+    for (CPUState *cpu : drop)
+        destroy_cpu(cpu);
+}
+
+void cpu_pool_invalidate(KernelState &kernel, const Address start, const size_t length) {
+    if (!kernel.cpu_pool)
+        return;
+    CpuPool &pool = *kernel.cpu_pool;
+    const std::lock_guard<std::mutex> lock(pool.mutex);
+    for (const CpuPool::Entry &e : pool.entries)
+        ::invalidate_jit_cache(*e.cpu, start, length);
+}
+
+CPUState *cpu_pool_take(KernelState &kernel, const Address entry, const std::string &name) {
+    const std::shared_ptr<CpuPool> pool_ptr = kernel.cpu_pool;
+    if (!pool_ptr)
+        return nullptr;
+    CpuPool &pool = *pool_ptr;
+    const std::lock_guard<std::mutex> lock(pool.mutex);
+    if (!pool.open || pool.entries.empty())
+        return nullptr;
+    size_t pick = 0;
+    int best = -1;
+    for (size_t k = 0; k < pool.entries.size(); k++) {
+        const CpuPool::Entry &e = pool.entries[k];
+        const int score = e.entry == entry ? (e.name == name ? 2 : 1) : 0;
+        if (score >= best) {
+            best = score;
+            pick = k;
+        }
+    }
+    CPUState *const cpu = pool.entries[pick].cpu;
+    pool.entries.erase(pool.entries.begin() + static_cast<std::ptrdiff_t>(pick));
+    return cpu;
+}
+
+void cpu_pool_retire(const std::shared_ptr<CpuPool> &pool_ptr, CPUState *cpu, const Address entry, const std::string &name) {
+    if (!cpu)
+        return;
+    if (!pool_ptr) {
+        destroy_cpu(cpu);
+        return;
+    }
+    CpuPool &pool = *pool_ptr;
+    CPUState *drop = cpu;
+    CPUState *evicted = nullptr;
+    {
+        const std::lock_guard<std::mutex> lock(pool.mutex);
+        if (pool.open && pool.kernel && !get_log_code(*cpu) && !get_log_mem(*cpu)
+            && pool.kernel->corenum_allocator.claim_corenum(static_cast<int>(get_processor_id(*cpu)))) {
+            if (pool.entries.size() >= CPU_POOL_MAX) {
+                evicted = pool.entries.front().cpu;
+                pool.kernel->corenum_allocator.free_corenum(static_cast<int>(get_processor_id(*evicted)));
+                pool.entries.erase(pool.entries.begin());
+            }
+            pool.entries.push_back({ cpu, entry, name });
+            drop = nullptr;
+        }
+    }
+    destroy_cpu(evicted);
+    destroy_cpu(drop);
 }
 
 void ThreadState::capture_host_cpu_clock() {

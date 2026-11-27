@@ -1602,6 +1602,26 @@ void PipelineCache::compiler_thread(MemState &mem) {
     }
 }
 
+static vk::PipelineColorBlendAttachmentState one_channel_blending(vk::PipelineColorBlendAttachmentState blending, const SceGxmColorFormat format) {
+    const int source = gxm::one_channel_source_component(format);
+    if (source <= 0)
+        return blending;
+    blending.colorWriteMask = vk::ColorComponentFlags(gxm::one_channel_write_mask(static_cast<VkColorComponentFlags>(blending.colorWriteMask), format));
+    if (source == 3) {
+        const auto stored_alpha = [](const vk::BlendFactor factor) {
+            if (factor == vk::BlendFactor::eDstAlpha)
+                return vk::BlendFactor::eDstColor;
+            if (factor == vk::BlendFactor::eOneMinusDstAlpha)
+                return vk::BlendFactor::eOneMinusDstColor;
+            return factor;
+        };
+        blending.srcColorBlendFactor = stored_alpha(blending.srcAlphaBlendFactor);
+        blending.dstColorBlendFactor = stored_alpha(blending.dstAlphaBlendFactor);
+        blending.colorBlendOp = blending.alphaBlendOp;
+    }
+    return blending;
+}
+
 bool PipelineCache::build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveType type, vk::RenderPass render_pass, const ProgramBinding &vertex_program_binding, const ProgramBinding &fragment_program_binding, const GxmRecordState &record, bool has_color_surface_data, const shader::Hints &hints, bool has_casts, MemState &mem, bool cache_only, bool retrieve_modules) {
     const VertexProgram &vertex_program = *vertex_program_binding.vertex_program;
     const SceGxmProgram *gxm_fragment_shader = fragment_program_binding.program();
@@ -1701,7 +1721,7 @@ bool PipelineCache::build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveTy
         };
         blend_attachments[1].colorWriteMask = vk::ColorComponentFlags();
     } else {
-        blend_attachments[0] = fragment_program.blending;
+        blend_attachments[0] = one_channel_blending(fragment_program.blending, hints.color_format);
     }
     // the stock Adreno driver drops a fragment program's buffer stores when the colour write mask is empty
     if (state.is_adreno_stock && !parts.is_fragment_disabled && !parts.vertex_stores && (gxm_fragment_shader->program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) && !blend_attachments[0].colorWriteMask) {

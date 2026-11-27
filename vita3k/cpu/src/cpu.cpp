@@ -58,6 +58,21 @@ CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, M
     return state;
 }
 
+void reuse_cpu(CPUState &state, SceUID thread_id) {
+    state.thread_id = thread_id;
+    state.svc_called = false;
+    state.svc = 0;
+    state.abort_pending.store(false);
+    state.abort_fault_addr.store(0);
+    state.abort_is_write.store(false);
+    state.on_guest_breakpoint = nullptr;
+    state.cpu->prepare_reuse();
+}
+
+void destroy_cpu(CPUState *state) {
+    delete state;
+}
+
 int run(CPUState &state) {
     return state.cpu->run();
 }

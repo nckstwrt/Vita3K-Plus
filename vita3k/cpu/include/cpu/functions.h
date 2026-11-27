@@ -27,6 +27,8 @@
 struct MemState;
 
 CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, MemState &mem);
+void reuse_cpu(CPUState &state, SceUID thread_id);
+void destroy_cpu(CPUState *state);
 int run(CPUState &state);
 int step(CPUState &state);
 void stop(CPUState &state);

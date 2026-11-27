@@ -17,6 +17,8 @@
 
 #include "SceGxm.h"
 
+#include "../SceProcessmgr/SceProcessmgr.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1566,6 +1568,10 @@ struct SceGxmShaderPatcher {
     FragmentProgramCache fragment_program_cache;
     SceGxmShaderPatcherParams params;
     std::multimap<Address, std::weak_ptr<renderer::ProgramBinding>> pending_warm;
+    std::vector<Address> registered_programs;
+    Ptr<SceGxmFragmentProgram> mask_update_program;
+    uint32_t program_serial = 0;
+    bool old_sdk = false;
 };
 
 // clang-format off
@@ -4789,6 +4795,10 @@ EXPORT(int, sceGxmSetYuvProfile) {
     return UNIMPLEMENTED();
 }
 
+static constexpr uint32_t LIBGXM_PATCHER_SIZE = 184;
+static constexpr uint32_t LIBGXM_REGISTERED_PROGRAM_SIZE = 36;
+static constexpr uint32_t LIBGXM_MASK_UPDATE_PROGRAM_SIZE = 304;
+
 static Address alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceGxmShaderPatcherParams &shaderPatcherParams, unsigned int size) {
     if (!shaderPatcherParams.hostAllocCallback) {
         LOG_ERROR("Empty hostAllocCallback");
@@ -4799,8 +4809,8 @@ static Address alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const Sce
 }
 
 template <typename T>
-static Ptr<T> alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceGxmShaderPatcherParams &shaderPatcherParams) {
-    const Address address = alloc_callbacked(emuenv, thread_id, shaderPatcherParams, sizeof(T));
+static Ptr<T> alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceGxmShaderPatcherParams &shaderPatcherParams, uint32_t libgxm_size) {
+    const Address address = alloc_callbacked(emuenv, thread_id, shaderPatcherParams, std::max<uint32_t>(libgxm_size, sizeof(T)));
     const Ptr<T> ptr(address);
     if (!ptr) {
         return ptr;
@@ -4808,11 +4818,6 @@ static Ptr<T> alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceG
     T *const memory = ptr.get(emuenv.mem);
     new (memory) T;
     return ptr;
-}
-
-template <typename T>
-static Ptr<T> alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, SceGxmShaderPatcher *shaderPatcher) {
-    return alloc_callbacked<T>(emuenv, thread_id, shaderPatcher->params);
 }
 
 static void free_callbacked(EmuEnvState &emuenv, SceUID thread_id, SceGxmShaderPatcher *shaderPatcher, Address data) {
@@ -4836,6 +4841,218 @@ static void free_callbacked(EmuEnvState &emuenv, SceUID thread_id, SceGxmShaderP
     }
     const auto thread = emuenv.kernel.get_thread(thread_id);
     thread->run_callback(params.hostFreeCallback.address(), { params.userData.address(), data.address() });
+}
+
+static Address buffer_alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceGxmShaderPatcherParams &params, uint32_t size) {
+    const auto thread = emuenv.kernel.get_thread(thread_id);
+    return thread->run_callback(params.bufferAllocCallback.address(), { params.userData.address(), size });
+}
+
+static void buffer_free_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceGxmShaderPatcherParams &params, Address &block) {
+    if (!block)
+        return;
+    if (params.bufferFreeCallback) {
+        const auto thread = emuenv.kernel.get_thread(thread_id);
+        thread->run_callback(params.bufferFreeCallback.address(), { params.userData.address(), block });
+    }
+    block = 0;
+}
+
+static Address usse_alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceGxmShaderPatcherParams &params, Ptr<SceGxmShaderPatcherUsseAllocCallback> callback, uint32_t size) {
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const Address offset = stack_alloc(*thread->cpu, 8);
+    *Ptr<uint32_t>(offset).get(emuenv.mem) = 0;
+    const Address block = thread->run_callback(callback.address(), { params.userData.address(), size, offset });
+    stack_free(*thread->cpu, 8);
+    return block;
+}
+
+static void usse_free_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceGxmShaderPatcherParams &params, Ptr<SceGxmShaderPatcherUsseFreeCallback> callback, Address &block) {
+    if (!block)
+        return;
+    if (callback) {
+        const auto thread = emuenv.kernel.get_thread(thread_id);
+        thread->run_callback(callback.address(), { params.userData.address(), block });
+    }
+    block = 0;
+}
+
+static void free_registration_buffers(EmuEnvState &emuenv, SceUID thread_id, const SceGxmShaderPatcherParams &params, SceGxmRegisteredProgram &rp) {
+    buffer_free_callbacked(emuenv, thread_id, params, rp.thread_buffer);
+    buffer_free_callbacked(emuenv, thread_id, params, rp.scratch_buffer);
+    buffer_free_callbacked(emuenv, thread_id, params, rp.literal_buffer);
+}
+
+static void forget_registration(SceGxmShaderPatcher &patcher, Address registration) {
+    const auto it = std::find(patcher.registered_programs.begin(), patcher.registered_programs.end(), registration);
+    if (it != patcher.registered_programs.end())
+        patcher.registered_programs.erase(it);
+}
+
+static const uint8_t *libgxm_varyings(const SceGxmProgram &program) {
+    return program.varyings_offset ? reinterpret_cast<const uint8_t *>(&program.varyings_offset) + program.varyings_offset : nullptr;
+}
+
+static uint32_t libgxm_align(uint32_t size, bool old_sdk) {
+    const uint32_t alignment = old_sdk ? 8 : 16;
+    return (size + alignment - 1) & ~(alignment - 1);
+}
+
+static uint32_t libgxm_vertex_fetch_size(uint32_t attribute_count, const SceGxmVertexStream *streams, uint32_t stream_count, uint32_t program_flags) {
+    const uint32_t flag17 = (program_flags & 0x20000) ? 1 : 0;
+    const uint32_t flag18 = (program_flags & 0x40000) ? 1 : 0;
+    uint32_t words = attribute_count + 2 + flag17 + flag18 + ((flag17 | flag18) ? 2 : 0);
+    for (uint32_t i = 0; streams && i < stream_count; i++)
+        words += (streams[i].indexSource & 1) ? 4 : 1;
+    const uint32_t s = stream_count + flag17 + flag18;
+    const uint32_t slots = std::max<uint32_t>((s & 1) | 2 | (2 * (s & ~1u)), (4 * attribute_count) | 1);
+    return 4 * (((slots + 4) & ~3u) + words);
+}
+
+static uint32_t libgxm_vertex_input_fetches(const SceGxmProgram &program, const SceGxmVertexAttribute *attributes, uint32_t attribute_count, bool old_sdk) {
+    const uint8_t *const used_registers = libgxm_varyings(program);
+    const auto used = [used_registers](uint32_t reg) -> uint32_t {
+        if (!used_registers)
+            return 0;
+        uint32_t word;
+        memcpy(&word, used_registers + 4 * (reg >> 5), sizeof(word));
+        return (word >> (reg & 31)) & 1;
+    };
+    uint32_t fetches = 0;
+    for (uint32_t i = 0; attributes && i < attribute_count; i++) {
+        const uint32_t format = static_cast<uint32_t>(attributes[i].format);
+        if (format == 10)
+            continue;
+        const uint32_t reg = attributes[i].regIndex;
+        const uint32_t components = attributes[i].componentCount;
+        const uint32_t mask = used(reg) | (used(reg + 1) << 1) | (used(reg + 2) << 2) | (used(reg + 3) << 3);
+        if (format <= 8) {
+            if ((1u << format) & 0xEF) {
+                for (uint32_t c = 0; c < components; c++)
+                    fetches += used(reg + c);
+            } else if ((1u << format) & 0x110) {
+                fetches += (components > 2 && (mask & 0xC)) ? 1 : 0;
+                fetches += (mask & 3) ? 1 : 0;
+            }
+        }
+        const uint32_t beyond = components < 32 ? mask & (15u << components) : 0;
+        fetches += (beyond >> 2) ? 1 : 0;
+        fetches += (beyond & 3) ? 1 : 0;
+    }
+    return std::max<uint32_t>(fetches, 1) + (old_sdk ? 4 : 9);
+}
+
+static uint32_t libgxm_secondary_code_size(const SceGxmProgram &program, bool old_sdk) {
+    uint32_t instructions = program.secondary_program_instr_count;
+    if (!instructions)
+        return old_sdk ? 40 : 80;
+    if (program.secondary_program_offset) {
+        uint32_t first_high;
+        memcpy(&first_high, reinterpret_cast<const uint8_t *>(&program.secondary_program_offset) + program.secondary_program_offset + 4, sizeof(first_high));
+        if ((first_high & 0xFF700000u) == 0xFA400000u)
+            instructions--;
+    }
+    return 8 * (instructions + (old_sdk ? 4 : 9));
+}
+
+static uint32_t libgxm_vertex_program_size(const SceGxmProgram &program, uint32_t attribute_count, const SceGxmVertexStream *streams, uint32_t stream_count) {
+    return libgxm_vertex_fetch_size(attribute_count, streams, stream_count, program.program_flags) + 15 + 4 * (stream_count + 30 + 4 * attribute_count);
+}
+
+static uint32_t libgxm_vertex_usse_size(const SceGxmProgram &program, const SceGxmVertexAttribute *attributes, uint32_t attribute_count, bool old_sdk) {
+    const uint32_t primary = libgxm_align(8 * libgxm_vertex_input_fetches(program, attributes, attribute_count, old_sdk), old_sdk) + 8 * (program.primary_program_instr_count + 2);
+    return libgxm_align(primary, old_sdk) + libgxm_secondary_code_size(program, old_sdk);
+}
+
+static uint32_t libgxm_fragment_program_size(const SceGxmProgram &program, bool blended) {
+    const uint8_t *const varyings = libgxm_varyings(program);
+    uint32_t a = 2, b = 3, words = 0;
+    if (varyings) {
+        uint16_t count, extra_words;
+        uint32_t table_offset;
+        memcpy(&count, varyings + 12, sizeof(count));
+        memcpy(&extra_words, varyings + 14, sizeof(extra_words));
+        memcpy(&table_offset, varyings + 16, sizeof(table_offset));
+        words = extra_words;
+        for (uint32_t i = 0; table_offset && i < count; i++) {
+            uint32_t entry;
+            memcpy(&entry, varyings + 16 + table_offset + 16 * i, sizeof(entry));
+            a += (entry & 0xF) == 15 ? 1 : 2;
+            b += (entry & 0xF) == 15 ? 1 : 5;
+        }
+    }
+    return 4 * (((b + 3) & ~3u) + a) + 15 + 4 * (words + 32) + (blended ? 4 : 0);
+}
+
+static bool libgxm_fragment_usse_size(const SceGxmProgram &program, SceGxmOutputRegisterFormat output_format, SceGxmMultisampleMode msaa, const SceGxmBlendInfo *blend_info, bool old_sdk, uint32_t &size, const char *&reason) {
+    static constexpr uint8_t FORMAT_TYPE_COUNT[12][2] = { { 9, 0 }, { 7, 4 }, { 8, 4 }, { 5, 2 }, { 6, 2 }, { 1, 4 }, { 1, 2 }, { 0, 2 }, { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
+    const uint8_t *const varyings = libgxm_varyings(program);
+    if (!varyings) {
+        reason = "a program without a varyings block";
+        return false;
+    }
+    uint32_t type = varyings[10];
+    uint32_t count = varyings[11];
+    uint32_t main = 0;
+    const uint32_t flags = program.program_flags;
+    if (!(flags & 0x10040)) {
+        const uint32_t format = static_cast<uint32_t>(output_format);
+        if (format >= 12) {
+            reason = "an unknown output register format";
+            return false;
+        }
+        if (!format) {
+            main = 1;
+        } else {
+            const uint32_t declared_type = type;
+            const uint32_t declared_count = count;
+            type = FORMAT_TYPE_COUNT[format][0];
+            count = FORMAT_TYPE_COUNT[format][1];
+            if (count <= declared_count && type == declared_type)
+                main = 1;
+            else if (declared_count == 4 && declared_type == 1)
+                main = 2;
+            else {
+                reason = "an output register format libgxm refuses for this program";
+                return false;
+            }
+        }
+    }
+    uint32_t phase = 0;
+    if (blend_info) {
+        uint8_t b[4];
+        memcpy(b, blend_info, sizeof(b));
+        if ((flags & 0x40) || (b[0] & 0xF0) || (b[1] & 0xF) > 5 || (b[1] >> 4) > 5 || (b[2] & 0xF) > 11 || b[2] > 0xBF || (b[3] & 0xF) > 11 || b[3] > 0xBF
+            || ((((b[1] & 0xF) + 12) & 0xF) <= 1 && b[2] != 0x11) || ((((b[1] >> 4) + 12) & 0xF) <= 1 && b[3] != 0x11)) {
+            reason = "blend info libgxm refuses";
+            return false;
+        }
+        if (!((type == 7 || type == 1) && count == 4)) {
+            reason = "blending on an output libgxm cannot blend";
+            return false;
+        }
+        const uint32_t funcs = b[1] ? 1 : 0;
+        uint32_t blend_code;
+        if (b[0] == 15 && !funcs) {
+            blend_code = 1;
+        } else if (type == 1) {
+            reason = "HALF4 software blending code";
+            return false;
+        } else {
+            blend_code = funcs + (b[0] != 15 ? 1 : 0);
+        }
+        const bool color_reads_destination = (b[1] & 0xF) && !((b[2] & 0xF) <= 5 && (b[2] >> 4) == 0);
+        const bool alpha_reads_destination = (b[1] >> 4) && !((b[3] & 0xF) <= 5 && (b[3] >> 4) == 0);
+        if ((!color_reads_destination && !alpha_reads_destination && b[0] == 15) || msaa == SCE_GXM_MULTISAMPLE_NONE)
+            main += blend_code;
+        else
+            phase = blend_code + 1;
+    }
+    if (!main)
+        main = (flags >> 2) & 1;
+    const uint32_t instructions = phase + program.primary_program_instr_count + main + (old_sdk ? 2 : 6);
+    size = libgxm_align(8 * instructions, old_sdk) + libgxm_secondary_code_size(program, old_sdk);
+    return true;
 }
 
 static std::shared_ptr<renderer::ProgramBinding> make_fragment_program_binding(const SceGxmFragmentProgram &program, const MemState &mem) {
@@ -4885,12 +5102,14 @@ EXPORT(int, sceGxmShaderPatcherCreate, const SceGxmShaderPatcherParams *params, 
     if (!params || !shaderPatcher)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
-    *shaderPatcher = alloc_callbacked<SceGxmShaderPatcher>(emuenv, thread_id, *params);
+    *shaderPatcher = alloc_callbacked<SceGxmShaderPatcher>(emuenv, thread_id, *params, LIBGXM_PATCHER_SIZE);
     assert(*shaderPatcher);
     if (!*shaderPatcher) {
         return RET_ERROR(SCE_GXM_ERROR_OUT_OF_MEMORY);
     }
-    shaderPatcher->get(emuenv.mem)->params = *params;
+    SceGxmShaderPatcher *const patcher = shaderPatcher->get(emuenv.mem);
+    patcher->params = *params;
+    patcher->old_sdk = static_cast<uint32_t>(CALL_EXPORT(sceKernelGetMainModuleSdkVersion)) <= 0x0164FFFF;
     return 0;
 }
 
@@ -4938,7 +5157,8 @@ EXPORT(int, sceGxmShaderPatcherCreateFragmentProgram, SceGxmShaderPatcher *shade
         return 0;
     }
 
-    *fragmentProgram = alloc_callbacked<SceGxmFragmentProgram>(emuenv, thread_id, shaderPatcher);
+    const SceGxmProgram &fragment_gxp = *programId->program.get(mem);
+    *fragmentProgram = alloc_callbacked<SceGxmFragmentProgram>(emuenv, thread_id, shaderPatcher->params, libgxm_fragment_program_size(fragment_gxp, blendInfo != nullptr));
     assert(*fragmentProgram);
     if (!*fragmentProgram) {
         return RET_ERROR(SCE_GXM_ERROR_OUT_OF_MEMORY);
@@ -4946,6 +5166,23 @@ EXPORT(int, sceGxmShaderPatcherCreateFragmentProgram, SceGxmShaderPatcher *shade
     SceGxmFragmentProgram *const fp = fragmentProgram->get(mem);
     fp->is_maskupdate = false;
     fp->program = programId->program;
+    fp->creation_serial = ++shaderPatcher->program_serial;
+    if (shaderPatcher->params.fragmentUsseAllocCallback) {
+        uint32_t usse_size = 0;
+        const char *reason = nullptr;
+        if (libgxm_fragment_usse_size(fragment_gxp, outputFormat, multisampleMode, blendInfo, shaderPatcher->old_sdk, usse_size, reason)) {
+            fp->usse_code = usse_alloc_callbacked(emuenv, thread_id, shaderPatcher->params, shaderPatcher->params.fragmentUsseAllocCallback, usse_size);
+        } else {
+            static std::atomic<uint32_t> skipped{ 0 };
+            const uint32_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+            uint32_t blend_word = 0;
+            if (blendInfo)
+                memcpy(&blend_word, blendInfo, sizeof(blend_word));
+            if (n <= 64 || (n & 255) == 0)
+                LOG_WARN("Fragment program 0x{:08X} (output format {}, msaa {}, blend 0x{:08X}): sizing {} is not supported, its USSE block is not requested (#{})",
+                    programId->program.address(), static_cast<int>(outputFormat), static_cast<int>(multisampleMode), blend_word, reason, n);
+        }
+    }
 
     if (gxm::LOG_FRAGOUT) {
         static std::mutex fragout_mutex;
@@ -4981,15 +5218,23 @@ EXPORT(int, sceGxmShaderPatcherCreateMaskUpdateFragmentProgram, SceGxmShaderPatc
     if (!shaderPatcher || !fragmentProgram)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
-    *fragmentProgram = alloc_callbacked<SceGxmFragmentProgram>(emuenv, thread_id, shaderPatcher);
+    if (shaderPatcher->mask_update_program) {
+        ++shaderPatcher->mask_update_program.get(mem)->reference_count;
+        *fragmentProgram = shaderPatcher->mask_update_program;
+        return 0;
+    }
+    const uint32_t gxp_offset = align(static_cast<uint32_t>(sizeof(SceGxmFragmentProgram)), 8);
+    *fragmentProgram = alloc_callbacked<SceGxmFragmentProgram>(emuenv, thread_id, shaderPatcher->params,
+        std::max<uint32_t>(LIBGXM_MASK_UPDATE_PROGRAM_SIZE, gxp_offset + static_cast<uint32_t>(size_mask_gxp)));
     assert(*fragmentProgram);
     if (!*fragmentProgram) {
         return RET_ERROR(SCE_GXM_ERROR_OUT_OF_MEMORY);
     }
     SceGxmFragmentProgram *const fp = fragmentProgram->get(mem);
     fp->is_maskupdate = true;
-    fp->program = Ptr<const SceGxmProgram>(alloc_callbacked(emuenv, thread_id, shaderPatcher->params, size_mask_gxp));
+    fp->program = Ptr<const SceGxmProgram>(fragmentProgram->address() + gxp_offset);
     memcpy(const_cast<SceGxmProgram *>(fp->program.get(mem)), mask_gxp, size_mask_gxp);
+    fp->creation_serial = ++shaderPatcher->program_serial;
 
     std::unique_ptr<renderer::FragmentProgram> renderer_data;
     if (!renderer::create(renderer_data, *emuenv.renderer, *fp->program.get(mem), nullptr, emuenv.renderer->gxp_ptr_map)) {
@@ -4998,6 +5243,7 @@ EXPORT(int, sceGxmShaderPatcherCreateMaskUpdateFragmentProgram, SceGxmShaderPatc
     fp->renderer_data = std::move(renderer_data);
     fp->renderer_binding = make_fragment_program_binding(*fp, mem);
     gxm_program_register(fragmentProgram->address(), GxmProgramKind::Fragment);
+    shaderPatcher->mask_update_program = *fragmentProgram;
 
     return 0;
 }
@@ -5029,7 +5275,8 @@ EXPORT(int, sceGxmShaderPatcherCreateVertexProgram, SceGxmShaderPatcher *shaderP
         return 0;
     }
 
-    *vertexProgram = alloc_callbacked<SceGxmVertexProgram>(emuenv, thread_id, shaderPatcher);
+    const SceGxmProgram &vertex_gxp = *programId->program.get(mem);
+    *vertexProgram = alloc_callbacked<SceGxmVertexProgram>(emuenv, thread_id, shaderPatcher->params, libgxm_vertex_program_size(vertex_gxp, attributeCount, streams, streamCount));
     assert(*vertexProgram);
     if (!*vertexProgram) {
         return RET_ERROR(SCE_GXM_ERROR_OUT_OF_MEMORY);
@@ -5037,6 +5284,11 @@ EXPORT(int, sceGxmShaderPatcherCreateVertexProgram, SceGxmShaderPatcher *shaderP
     SceGxmVertexProgram *const vp = vertexProgram->get(mem);
     vp->program = programId->program;
     vp->key_hash = key.hash;
+    vp->creation_serial = ++shaderPatcher->program_serial;
+    if (shaderPatcher->params.vertexUsseAllocCallback) {
+        vp->usse_code = usse_alloc_callbacked(emuenv, thread_id, shaderPatcher->params, shaderPatcher->params.vertexUsseAllocCallback,
+            libgxm_vertex_usse_size(vertex_gxp, attributes, attributeCount, shaderPatcher->old_sdk));
+    }
 
     if (streams && streamCount > 0) {
         vp->streams.insert(vp->streams.end(), &streams[0], &streams[streamCount]);
@@ -5071,7 +5323,14 @@ EXPORT(int, sceGxmShaderPatcherDestroy, Ptr<SceGxmShaderPatcher> shaderPatcher) 
     if (!shaderPatcher)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
-    free_callbacked(emuenv, thread_id, shaderPatcher.get(emuenv.mem), shaderPatcher);
+    SceGxmShaderPatcher *const patcher = shaderPatcher.get(emuenv.mem);
+    while (!patcher->registered_programs.empty()) {
+        const Ptr<SceGxmRegisteredProgram> registration(patcher->registered_programs.back());
+        patcher->registered_programs.pop_back();
+        free_registration_buffers(emuenv, thread_id, patcher->params, *registration.get(emuenv.mem));
+        free_callbacked(emuenv, thread_id, patcher, registration);
+    }
+    free_callbacked(emuenv, thread_id, patcher, shaderPatcher);
 
     return 0;
 }
@@ -5091,35 +5350,40 @@ EXPORT(int, sceGxmShaderPatcherForceUnregisterProgram, SceGxmShaderPatcher *shad
     guest_sched_release_for_block();
     renderer::finish(*emuenv.renderer, nullptr);
 
-    // look for existing programs and free them
     uint32_t live_refs = 0;
     if (rp->program.get(emuenv.mem)->is_vertex()) {
-        for (auto it = shaderPatcher->vertex_program_cache.begin(); it != shaderPatcher->vertex_program_cache.end();) {
-            if (it->first.vertex_program.self == programId.address()) {
-                SceGxmVertexProgram *vertex_program = it->second.get(emuenv.mem);
-                live_refs += vertex_program->reference_count.load();
-                while (vertex_program->compile_threads_on.load(std::memory_order_acquire) > 0)
-                    std::this_thread::yield();
+        std::vector<VertexProgramCache::iterator> doomed;
+        for (auto it = shaderPatcher->vertex_program_cache.begin(); it != shaderPatcher->vertex_program_cache.end(); ++it) {
+            if (it->first.vertex_program.self == programId.address())
+                doomed.push_back(it);
+        }
+        std::sort(doomed.begin(), doomed.end(), [&](const auto &a, const auto &b) { return a->second.get(emuenv.mem)->creation_serial > b->second.get(emuenv.mem)->creation_serial; });
+        for (const auto &it : doomed) {
+            SceGxmVertexProgram *vertex_program = it->second.get(emuenv.mem);
+            live_refs += vertex_program->reference_count.load();
+            while (vertex_program->compile_threads_on.load(std::memory_order_acquire) > 0)
+                std::this_thread::yield();
 
-                free_callbacked(emuenv, thread_id, shaderPatcher, it->second);
-                it = shaderPatcher->vertex_program_cache.erase(it);
-            } else {
-                ++it;
-            }
+            usse_free_callbacked(emuenv, thread_id, shaderPatcher->params, shaderPatcher->params.vertexUsseFreeCallback, vertex_program->usse_code);
+            free_callbacked(emuenv, thread_id, shaderPatcher, it->second);
+            shaderPatcher->vertex_program_cache.erase(it);
         }
     } else {
-        for (auto it = shaderPatcher->fragment_program_cache.begin(); it != shaderPatcher->fragment_program_cache.end();) {
-            if (it->first.fragment_program.self == programId.address()) {
-                SceGxmFragmentProgram *frag_program = it->second.get(emuenv.mem);
-                live_refs += frag_program->reference_count.load();
-                while (frag_program->compile_threads_on.load(std::memory_order_acquire) > 0)
-                    std::this_thread::yield();
+        std::vector<FragmentProgramCache::iterator> doomed;
+        for (auto it = shaderPatcher->fragment_program_cache.begin(); it != shaderPatcher->fragment_program_cache.end(); ++it) {
+            if (it->first.fragment_program.self == programId.address())
+                doomed.push_back(it);
+        }
+        std::sort(doomed.begin(), doomed.end(), [&](const auto &a, const auto &b) { return a->second.get(emuenv.mem)->creation_serial > b->second.get(emuenv.mem)->creation_serial; });
+        for (const auto &it : doomed) {
+            SceGxmFragmentProgram *frag_program = it->second.get(emuenv.mem);
+            live_refs += frag_program->reference_count.load();
+            while (frag_program->compile_threads_on.load(std::memory_order_acquire) > 0)
+                std::this_thread::yield();
 
-                free_callbacked(emuenv, thread_id, shaderPatcher, it->second);
-                it = shaderPatcher->fragment_program_cache.erase(it);
-            } else {
-                ++it;
-            }
+            usse_free_callbacked(emuenv, thread_id, shaderPatcher->params, shaderPatcher->params.fragmentUsseFreeCallback, frag_program->usse_code);
+            free_callbacked(emuenv, thread_id, shaderPatcher, it->second);
+            shaderPatcher->fragment_program_cache.erase(it);
         }
     }
 
@@ -5130,6 +5394,8 @@ EXPORT(int, sceGxmShaderPatcherForceUnregisterProgram, SceGxmShaderPatcher *shad
             LOG_INFO("[PROGLIFE] sceGxmShaderPatcherForceUnregisterProgram 0x{:X} freed programs the game still referenced {} time(s) (#{})", programId.address(), live_refs, k);
     }
 
+    free_registration_buffers(emuenv, thread_id, shaderPatcher->params, *rp);
+    forget_registration(*shaderPatcher, programId.address());
     rp->program.reset();
     free_callbacked(emuenv, thread_id, shaderPatcher, programId);
 
@@ -5198,7 +5464,7 @@ EXPORT(int, sceGxmShaderPatcherRegisterProgram, SceGxmShaderPatcher *shaderPatch
     if (!shaderPatcher || !programHeader || !programId)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
-    *programId = alloc_callbacked<SceGxmRegisteredProgram>(emuenv, thread_id, shaderPatcher);
+    *programId = alloc_callbacked<SceGxmRegisteredProgram>(emuenv, thread_id, shaderPatcher->params, LIBGXM_REGISTERED_PROGRAM_SIZE);
     assert(*programId);
     if (!*programId) {
         return RET_ERROR(SCE_GXM_ERROR_OUT_OF_MEMORY);
@@ -5209,6 +5475,16 @@ EXPORT(int, sceGxmShaderPatcherRegisterProgram, SceGxmShaderPatcher *shaderPatch
     rp->self = programId->address();
 
     const SceGxmProgram *const program = programHeader.get(emuenv.mem);
+    if (program && shaderPatcher->params.bufferAllocCallback) {
+        if (program->literal_buffer_count)
+            rp->literal_buffer = buffer_alloc_callbacked(emuenv, thread_id, shaderPatcher->params, 4 * program->literal_buffer_count);
+        if (program->scratch_buffer_count)
+            rp->scratch_buffer = buffer_alloc_callbacked(emuenv, thread_id, shaderPatcher->params, 4 * program->scratch_buffer_count);
+        if (program->thread_buffer_count)
+            rp->thread_buffer = buffer_alloc_callbacked(emuenv, thread_id, shaderPatcher->params, 4 * program->thread_buffer_count);
+    }
+    shaderPatcher->registered_programs.push_back(programId->address());
+
     if (program && (program->program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE))
         renderer::stream_snapshot_disable_for_program(programHeader.address(), program->program_flags);
 
@@ -5235,6 +5511,9 @@ EXPORT(int, sceGxmShaderPatcherReleaseFragmentProgram, SceGxmShaderPatcher *shad
                 break;
             }
         }
+        if (shaderPatcher->mask_update_program == fragmentProgram)
+            shaderPatcher->mask_update_program = Ptr<SceGxmFragmentProgram>();
+        usse_free_callbacked(emuenv, thread_id, shaderPatcher->params, shaderPatcher->params.fragmentUsseFreeCallback, fp->usse_code);
         free_callbacked(emuenv, thread_id, shaderPatcher, fragmentProgram);
     }
 
@@ -5261,6 +5540,7 @@ EXPORT(int, sceGxmShaderPatcherReleaseVertexProgram, SceGxmShaderPatcher *shader
                 break;
             }
         }
+        usse_free_callbacked(emuenv, thread_id, shaderPatcher->params, shaderPatcher->params.vertexUsseFreeCallback, vp->usse_code);
         free_callbacked(emuenv, thread_id, shaderPatcher, vertexProgram);
     }
 
@@ -5305,6 +5585,8 @@ EXPORT(int, sceGxmShaderPatcherUnregisterProgram, SceGxmShaderPatcher *shaderPat
     }
     if (leftover)
         LOG_DEBUG("[PROGLIFE] sceGxmShaderPatcherUnregisterProgram 0x{:X}: {} cached program(s) still alive, dropped from the cache", programId.address(), leftover);
+    free_registration_buffers(emuenv, thread_id, shaderPatcher->params, *rp);
+    forget_registration(*shaderPatcher, programId.address());
     rp->program.reset();
 
     free_callbacked(emuenv, thread_id, shaderPatcher, programId);

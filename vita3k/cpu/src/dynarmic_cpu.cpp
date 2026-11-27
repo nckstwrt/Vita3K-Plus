@@ -875,3 +875,14 @@ void DynarmicCPU::clear_exclusive() {
     maybe_exclusive = false;
     shared_monitor.ClearProcessor(core_id);
 }
+
+void DynarmicCPU::prepare_reuse() {
+    halted = false;
+    break_ = false;
+    crashed = false;
+    has_pending_log_code = false;
+    has_pending_log_mem = false;
+    maybe_exclusive = false;
+    jit->ClearExclusiveState();
+    shared_monitor.ClearProcessor(core_id);
+}

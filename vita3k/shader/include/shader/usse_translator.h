@@ -58,6 +58,8 @@ public:
     // extra1 is either lod or ddx, extra2 is ddy
     spv::Id do_fetch_texture(const spv::Id tex, const int texture_index, const int dim, const Coord &coord, const DataType dest_type, const int lod_mode,
         const spv::Id extra1 = spv::NoResult, const spv::Id extra2 = spv::NoResult, const int gather4_comp = -1);
+    // The 24-bit depth words of an unsigned integer read of an X8U24 texture rebuilt from the sampled 0..1 depths as float bits
+    spv::Id x8u24_depth_word(const spv::Id sample);
 
     USSETranslatorVisitor() = delete;
     explicit USSETranslatorVisitor(spv::Builder &_b, USSERecompiler &_recompiler, const SceGxmProgram &program, const FeatureState &features,

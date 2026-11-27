@@ -44,6 +44,7 @@
 #include <vector>
 
 struct ThreadState;
+struct CpuPool;
 struct MemState;
 
 struct CodecEngineBlock;
@@ -86,6 +87,7 @@ struct CorenumAllocator {
 
     int new_corenum();
     void free_corenum(const int num);
+    bool claim_corenum(const int num);
 };
 
 struct VarBindingInfo {
@@ -158,6 +160,8 @@ struct KernelState {
 
     bool cpu_opt;
     CorenumAllocator corenum_allocator;
+    // the CPUs (with their compiled code) of exited threads handed to new threads
+    std::shared_ptr<CpuPool> cpu_pool;
     CallImportFunc call_import;
 
     // Shared NOP+WFI sentinel used by the Dynarmic as the halt return address

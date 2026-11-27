@@ -43,6 +43,7 @@ struct SamplerInfo {
     DataType component_type;
     uint8_t component_count;
     bool is_cube;
+    bool x8u24 = false;
 };
 using SamplerMap = std::map<uint32_t, SamplerInfo>;
 
@@ -150,6 +151,7 @@ struct NonDependentTextureQueryCallInfo {
     DataType component_type;
     uint8_t component_count;
     uint8_t store_component_count = 0; // How many components the query actually writes
+    bool x8u24 = false;
 };
 
 using NonDependentTextureQueryCallInfos = std::vector<NonDependentTextureQueryCallInfo>;

@@ -54,6 +54,11 @@ void CorenumAllocator::free_corenum(const int num) {
     alloc.free(num, 1);
 }
 
+bool CorenumAllocator::claim_corenum(const int num) {
+    const std::lock_guard<std::mutex> guard(lock);
+    return num >= 0 && alloc.allocate_at(static_cast<std::uint32_t>(num), 1) == 0;
+}
+
 void CorenumAllocator::set_max_core_count(const std::size_t max) {
     const std::lock_guard<std::mutex> guard(lock);
     alloc.set_maximum(max);
@@ -103,6 +108,7 @@ KernelState::KernelState()
 
 bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cpu_opt) {
     corenum_allocator.set_max_core_count(MAX_CORE_COUNT);
+    cpu_pool_open(*this);
     request_precise_host_timer();
 
     start_tick = rtc_get_ticks(rtc_base_ticks());
@@ -153,6 +159,7 @@ void KernelState::invalidate_jit_cache(Address start, size_t length) {
     for (const auto &[_, thread] : threads) {
         ::invalidate_jit_cache(*thread->cpu, start, length);
     }
+    cpu_pool_invalidate(*this, start, length);
 }
 
 static thread_local SceUID tls_self_id = 0;
@@ -577,6 +584,7 @@ void KernelState::resume_world() {
 }
 
 void KernelState::deinit(MemState &mem) {
+    cpu_pool_close(*this);
     process_exit();
     threads.clear();
 

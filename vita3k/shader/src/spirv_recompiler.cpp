@@ -747,6 +747,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
             const SceGxmTextureFormat texture_format = translation_state.is_fragment ? translation_state.hints->fragment_textures[sampler_resource_index] : translation_state.hints->vertex_textures[sampler_resource_index];
             tex_query_info.component_type = get_texture_component_type(texture_format);
             tex_query_info.component_count = get_texture_component_count(texture_format);
+            tex_query_info.x8u24 = gxm::get_base_format(texture_format) == SCE_GXM_TEXTURE_BASE_FORMAT_X8U24;
 
             // Size of this extra pa occupied
             // Force this to be PRIVATE
@@ -840,7 +841,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
                 b.addDecoration(tex_query_info.sampler, spv::DecorationBinding, sampler_resource_index);
                 if (translation_state.is_vulkan)
                     b.addDecoration(tex_query_info.sampler, spv::DecorationDescriptorSet, program.is_vertex() ? 2 : 3);
-                samplers[sampler_resource_index] = { tex_query_info.sampler, sampler_resource_index, tex_query_info.component_type, tex_query_info.component_count, (dim_type == spv::DimCube) };
+                samplers[sampler_resource_index] = { tex_query_info.sampler, sampler_resource_index, tex_query_info.component_type, tex_query_info.component_count, (dim_type == spv::DimCube), tex_query_info.x8u24 };
             } else {
                 tex_query_info.sampler = samplers[sampler_resource_index].id;
             }
@@ -1568,7 +1569,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
             sampler.index,
             get_texture_component_type(texture_format),
             get_texture_component_count(texture_format),
-            sampler.is_cube
+            sampler.is_cube,
+            gxm::get_base_format(texture_format) == SCE_GXM_TEXTURE_BASE_FORMAT_X8U24
         };
 
         if (translation_state.is_vulkan) {

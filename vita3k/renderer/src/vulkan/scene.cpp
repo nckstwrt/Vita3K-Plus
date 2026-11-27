@@ -791,7 +791,7 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     frag_ublock.writing_mask = context.record.writing_mask;
     {
         const auto &bound_fragment = context.record.fragment_program_binding->fragment_program;
-        frag_ublock.color_write_mask = static_cast<float>(bound_fragment->color_write_mask);
+        frag_ublock.color_write_mask = static_cast<float>(gxm::one_channel_write_mask(bound_fragment->color_write_mask, context.record.color_surface.colorFormat));
     }
     frag_ublock.res_multiplier = context.state.res_multiplier;
     frag_ublock.use_raw_image = (context.state.features.preserve_f16_nan_as_u16

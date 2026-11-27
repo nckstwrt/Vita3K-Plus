@@ -42,6 +42,11 @@ int one_channel_source_component(SceGxmColorFormat src) {
     }
 }
 
+uint32_t one_channel_write_mask(uint32_t rgba_mask, SceGxmColorFormat format) {
+    const int source = one_channel_source_component(format);
+    return source > 0 ? (rgba_mask >> source) & 1 : rgba_mask;
+}
+
 size_t bits_per_pixel(SceGxmColorBaseFormat base_format) {
     switch (base_format) {
     case SCE_GXM_COLOR_BASE_FORMAT_U8:
