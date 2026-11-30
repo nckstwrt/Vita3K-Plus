@@ -1241,7 +1241,6 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
 void VKState::late_init(const Config &cfg, const std::string_view game_id, MemState &mem) {
     this->mem = &mem;
 
-    bool use_high_accuracy = cfg.current_config.high_accuracy;
     surface_sync_clamp_rt = cfg.surface_sync_clamp_rt;
 
     constexpr bool force_direct_fragcolor_variant = false;
@@ -1251,7 +1250,7 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
     }
 
     // shader interlock is more accurate but slower
-    if (features.support_shader_interlock && use_high_accuracy) {
+    if (features.support_shader_interlock) {
         LOG_INFO("Using shader interlock for accurate framebuffer fetch emulation");
     } else {
         // We use subpass input to get something similar to direct fragcolor access (there is no difference for the shader)
@@ -1268,12 +1267,6 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
     if (cfg.disable_programmable_blending && features.direct_fragcolor) {
         LOG_INFO("Programmable blending emulation disabled by config (framebuffer fetch will read nothing)");
         features.direct_fragcolor = false;
-    }
-
-    // texture viewport is faster but not entirely accurate
-    if (support_standard_layout && !use_high_accuracy) {
-        LOG_INFO("The Vulkan renderer is using texture viewport for better performance");
-        features.use_texture_viewport = true;
     }
 
     // parse the mapping method
@@ -1409,10 +1402,10 @@ void VKState::log_gpu_configuration(const Config &cfg) {
 
     const char *mapping_names[] = { "Disabled", "DoubleBuffer", "ExternalHost", "PageTable", "NativeBuffer" };
     const int mapping_idx = static_cast<int>(mapping_method);
-    LOG_INFO("  session config: mapping_method={} screen_filter={} res_multiplier={} high_accuracy={} validation_layer={}",
+    LOG_INFO("  session config: mapping_method={} screen_filter={} res_multiplier={} validation_layer={}",
         (mapping_idx >= 0 && mapping_idx <= 4) ? mapping_names[mapping_idx] : "?",
         screen_renderer.filter ? screen_renderer.filter->get_name() : "<not created yet>",
-        res_multiplier, cfg.current_config.high_accuracy, cfg.validation_layer);
+        res_multiplier, cfg.validation_layer);
     LOG_INFO("  session config: fullscreen={} stretch_display_area={} hd_res_pixel_perfect={} swapchain={}x{} is_adreno_stock={} is_adreno_turnip={} is_mesa_turnip={}",
         fullscreen, stretch_the_display_area, fullscreen_hd_res_pixel_perfect,
         screen_renderer.extent.width, screen_renderer.extent.height, is_adreno_stock, is_adreno_turnip, is_mesa_turnip);

@@ -505,22 +505,6 @@ private fun GpuSettingsSection(
                 help = screenFilterHelp,
                 onShowHelp = onShowHelp
             )
-            if (isVulkan) {
-                val accuracyTitle = stringResource(R.string.settings_gpu_accuracy)
-                val accuracyHelp = helpEntry(accuracyTitle, stringResource(R.string.settings_gpu_accuracy_desc))
-                val accuracyOptions = listOf(
-                    stringResource(R.string.settings_gpu_accuracy_standard),
-                    stringResource(R.string.settings_gpu_accuracy_high)
-                )
-                SettingsChoiceField(
-                    title = accuracyTitle,
-                    options = accuracyOptions,
-                    selectedIndex = if (cfg.highAccuracy) 1 else 0,
-                    onSelect = { index -> onUpdate { highAccuracy = index == 1 } },
-                    help = accuracyHelp,
-                    onShowHelp = onShowHelp
-                )
-            }
             if (!isVulkan) {
                 SettingsToggleRow(
                     title = stringResource(R.string.settings_gpu_vsync),
@@ -534,16 +518,6 @@ private fun GpuSettingsSection(
                 )
             }
             if (isVulkan) {
-                SettingsToggleRow(
-                    title = stringResource(R.string.settings_gpu_disable_surface_sync),
-                    checked = cfg.disableSurfaceSync,
-                    onCheckedChange = { onUpdate { disableSurfaceSync = it } },
-                    help = SettingsHelpEntry(
-                        title = stringResource(R.string.settings_gpu_disable_surface_sync),
-                        body = stringResource(R.string.settings_gpu_disable_surface_sync_desc)
-                    ),
-                    onShowHelp = onShowHelp
-                )
                 SettingsToggleRow(
                     title = stringResource(R.string.settings_gpu_async_pipeline),
                     checked = cfg.asyncPipelineCompilation,

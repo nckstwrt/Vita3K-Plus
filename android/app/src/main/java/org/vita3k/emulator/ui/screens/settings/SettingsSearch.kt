@@ -57,11 +57,7 @@ internal fun rememberSettingsSearchEntries(
         add(entry(SettingsCategory.Core, R.string.settings_modules_list_title, keywords = "lle modules firmware"))
         add(entry(SettingsCategory.Cpu, R.string.settings_cpu_opt, R.string.settings_cpu_opt_desc))
         add(entry(SettingsCategory.Gpu, R.string.settings_gpu_backend, R.string.settings_gpu_backend_desc))
-        add(entry(SettingsCategory.Gpu, R.string.settings_gpu_accuracy, R.string.settings_gpu_accuracy_desc))
         add(entry(SettingsCategory.Gpu, R.string.settings_gpu_vsync, R.string.settings_gpu_vsync_desc))
-        if (isVulkan) {
-            add(entry(SettingsCategory.Gpu, R.string.settings_gpu_disable_surface_sync, R.string.settings_gpu_disable_surface_sync_desc))
-        }
         add(entry(SettingsCategory.Gpu, R.string.settings_gpu_async_pipeline, R.string.settings_gpu_async_pipeline_desc))
         add(entry(SettingsCategory.Gpu, R.string.settings_gpu_accurate_scheduling, R.string.settings_gpu_accurate_scheduling_desc))
         add(entry(SettingsCategory.Gpu, R.string.settings_gpu_guest_cores, R.string.settings_gpu_guest_cores_desc))

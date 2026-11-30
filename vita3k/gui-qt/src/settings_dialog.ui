@@ -580,64 +580,6 @@ QGroupBox[flat=&quot;true&quot;]::title {
                  </widget>
                 </item>
                 <item row="1" column="1">
-                 <widget class="QGroupBox" name="gb_renderer_accuracy">
-                  <property name="title">
-                   <string>Rendering Accuracy</string>
-                  </property>
-                  <property name="flat">
-                   <bool>true</bool>
-                  </property>
-                  <layout class="QVBoxLayout" name="gb_renderer_accuracy_layout">
-                   <property name="leftMargin">
-                    <number>0</number>
-                   </property>
-                   <property name="topMargin">
-                    <number>6</number>
-                   </property>
-                   <property name="rightMargin">
-                    <number>0</number>
-                   </property>
-                   <property name="bottomMargin">
-                    <number>0</number>
-                   </property>
-                   <item>
-                    <widget class="QComboBox" name="renderer_accuracy_box"/>
-                   </item>
-                  </layout>
-                 </widget>
-                </item>
-                <item row="2" column="0">
-                 <widget class="QGroupBox" name="gb_surface_sync">
-                  <property name="title">
-                   <string>Surface Sync</string>
-                  </property>
-                  <property name="flat">
-                   <bool>true</bool>
-                  </property>
-                  <layout class="QVBoxLayout" name="gb_surface_sync_layout">
-                   <property name="leftMargin">
-                    <number>0</number>
-                   </property>
-                   <property name="topMargin">
-                    <number>6</number>
-                   </property>
-                   <property name="rightMargin">
-                    <number>0</number>
-                   </property>
-                   <property name="bottomMargin">
-                    <number>0</number>
-                   </property>
-                   <item>
-                    <widget class="QCheckBox" name="disable_surface_sync">
-                     <property name="text">
-                      <string>Disable Surface Sync</string>
-                     </property>
-                    </widget>
-                   </item>
-                  </layout>
-                 </widget>
-                </item>
-                <item row="2" column="1">
                  <widget class="QGroupBox" name="gb_opengl_options">
                   <property name="title">
                    <string>OpenGL Options</string>
@@ -668,7 +610,7 @@ QGroupBox[flat=&quot;true&quot;]::title {
                   </layout>
                  </widget>
                 </item>
-                <item row="3" column="0" colspan="2">
+                <item row="2" column="0" colspan="2">
                  <widget class="QGroupBox" name="gb_vulkan_options">
                   <property name="title">
                    <string>Vulkan Options</string>
