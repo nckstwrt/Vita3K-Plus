@@ -361,6 +361,8 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
 
     if (scene_ex_loads_other_surface && framebuffer.ds_image)
         state.surface_cache.load_depth_stencil_from_surface(scene_ex_load_surface, framebuffer.ds_image);
+    else if (ds_surface_fin != nullptr && depth_load && framebuffer.ds_image)
+        state.surface_cache.load_depth_from_aliased_color(*ds_surface_fin, framebuffer.ds_image);
 
     // the GPU loads a force-loaded depth/stencil from memory
     constexpr bool load_shader_written_stencil = true;

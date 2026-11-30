@@ -468,6 +468,7 @@ void VKSurfaceCache::destroy_surface(DepthStencilSurfaceCacheInfo &info) {
         destroy_queue.add_buffer(copy.staging);
     }
     info.stencil_copies.clear();
+    destroy_queue.add_buffer(info.alias_staging);
 
     destroy_queue.add(info.depth_view);
     destroy_queue.add(info.stencil_view);
@@ -1968,6 +1969,17 @@ void VKSurfaceCache::resolve_ds_scene_end(bool scene_wrote_depth) {
     pending_ds_scene = nullptr;
 }
 
+static uint32_t ds_bytes_per_sample(const SceGxmDepthStencilFormat format) {
+    switch (format) {
+    case SCE_GXM_DEPTH_STENCIL_FORMAT_S8:
+        return 1;
+    case SCE_GXM_DEPTH_STENCIL_FORMAT_D16:
+        return 2;
+    default:
+        return 4;
+    }
+}
+
 SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(SceGxmDepthStencilSurface *depth_stencil, const uint32_t width, const uint32_t height) {
     // when writing we use the render target size which is already upscaled
     int32_t memory_width = static_cast<int32_t>(width / state.res_multiplier);
@@ -2001,11 +2013,15 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
             cached_info = it->second;
     }
 
+    const uint64_t attach_scene = scene_context ? scene_context->scene_timestamp : 0;
+
     if (cached_info != nullptr) {
         // this the most recently used depth-stencil surface
         ds_surface_queue.set_as_mru(cached_info);
         if (scene_context)
             cached_info->last_attached_frame = state.frame_timestamp;
+        cached_info->prev_attach_scene = cached_info->last_attach_scene;
+        cached_info->last_attach_scene = attach_scene;
 
         const bool need_remake = cached_info->texture.width < width
             || cached_info->texture.height < height
@@ -2013,6 +2029,18 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
             || cached_info->tiling != tiling;
 
         if (!need_remake) {
+            if (cached_info->texture.width == width && cached_info->texture.height == height
+                && (cached_info->samples_per_texel_x != samples_per_texel_x || cached_info->samples_per_texel_y != samples_per_texel_y)) {
+                LOG_INFO_ONCE("Depth-stencil surface 0x{:08X} is now filled with {}x{} samples per texel (it was {}x{})", depth_stencil->depth_data.address(),
+                    samples_per_texel_x, samples_per_texel_y, cached_info->samples_per_texel_x, cached_info->samples_per_texel_y);
+                cached_info->samples_per_texel_x = samples_per_texel_x;
+                cached_info->samples_per_texel_y = samples_per_texel_y;
+                cached_info->memory_width = memory_width;
+                cached_info->memory_height = memory_height;
+                cached_info->multisample_mode = target->multisample_mode;
+                cached_info->total_bytes = ds_bytes_per_sample(depth_stencil->get_format()) * depth_stencil->get_stride() * static_cast<uint32_t>(memory_height);
+            }
+
             // MSAA passes rasterise at the sample rate, so a pass whose colour surface downscales
             // draws through a viewport half the size of the pass that filled the shared depth/stencil
             constexpr bool disable_ds_resample = false;
@@ -2097,6 +2125,8 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
         stencil_address_lookup[depth_stencil->stencil_data.address()] = cached_info;
 
     cached_info->surface = *depth_stencil;
+    cached_info->prev_attach_scene = 0;
+    cached_info->last_attach_scene = attach_scene;
     cached_info->memory_width = memory_width;
     cached_info->memory_height = memory_height;
     cached_info->samples_per_texel_x = samples_per_texel_x;
@@ -2104,20 +2134,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
     cached_info->multisample_mode = target->multisample_mode;
     cached_info->stride_samples = depth_stencil->get_stride();
     cached_info->tiling = tiling;
-
-    uint32_t bytes_per_sample;
-    switch (depth_stencil->get_format()) {
-    case SCE_GXM_DEPTH_STENCIL_FORMAT_S8:
-        bytes_per_sample = 1;
-        break;
-    case SCE_GXM_DEPTH_STENCIL_FORMAT_D16:
-        bytes_per_sample = 2;
-        break;
-    default:
-        bytes_per_sample = 4;
-        break;
-    }
-    cached_info->total_bytes = bytes_per_sample * depth_stencil->get_stride() * memory_height;
+    cached_info->total_bytes = ds_bytes_per_sample(depth_stencil->get_format()) * depth_stencil->get_stride() * memory_height;
 
     vkutil::Image &image = cached_info->texture;
 
@@ -2271,6 +2288,13 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
     int32_t memory_width = gxm::get_width(texture);
     int32_t memory_height = gxm::get_height(texture);
 
+    // the scene sampling a depth texture that is not served draws from memory the surface cache never filled
+    const auto missed = [&]() -> std::optional<TextureLookupResult> {
+        if (can_be_depth && !rgba_alias)
+            note_depth_read_miss();
+        return std::nullopt;
+    };
+
     SurfaceTiling tiling;
     uint32_t stride_samples;
 
@@ -2289,12 +2313,12 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
         break;
     default:
         // a depth/stencil is never swizzled
-        return std::nullopt;
+        return missed();
     }
 
     if (stride_samples % 32 != 0)
         // a depth/stencil always has a stride which is a multiple of the tile size
-        return std::nullopt;
+        return missed();
 
     // take upscaling into account
     uint32_t width = scaled_size(static_cast<uint32_t>(memory_width), state.res_multiplier, "depth surface read as a texture, width");
@@ -2348,7 +2372,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
     }
 
     if (found_info == nullptr)
-        return std::nullopt;
+        return missed();
 
     DepthStencilSurfaceCacheInfo &cached_info = *found_info;
     cached_info.texture_reads++;
@@ -2357,7 +2381,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
         return retrieve_depth_as_rgba_alias(texture, texture_viewport, cached_info, address - surface_address, tiling, stride_samples, width, height);
 
     if (tiling != cached_info.tiling || stride_samples != cached_info.stride_samples)
-        return std::nullopt;
+        return missed();
 
     // we sample from it, set the surface as most recently used
     ds_surface_queue.set_as_mru(found_info);
@@ -4077,6 +4101,91 @@ void VKSurfaceCache::load_depth_stencil_from_surface(const SceGxmDepthStencilSur
     cmd_buffer.copyImage(source.image, vk::ImageLayout::eTransferSrcOptimal, store_image->image, vk::ImageLayout::eTransferDstOptimal, regions);
     source.transition_to(cmd_buffer, vkutil::ImageLayout::DepthStencilReadOnly, vkutil::ds_subresource_range);
     store_image->transition_to(cmd_buffer, vkutil::ImageLayout::DepthStencilReadOnly, vkutil::ds_subresource_range);
+}
+
+void VKSurfaceCache::note_depth_read_miss() {
+    VKContext *context = reinterpret_cast<VKContext *>(state.context);
+    if (!context)
+        return;
+    const auto it = color_address_lookup.find(context->record.color_surface.data.address());
+    if (it != color_address_lookup.end())
+        it->second->missed_depth_read_scene = context->scene_timestamp;
+}
+
+// a game can render 32-bit float values into a colour surface and load the same memory as the F32 depth buffer of a later scene
+void VKSurfaceCache::load_depth_from_aliased_color(const SceGxmDepthStencilSurface &depth_stencil, vkutil::Image *ds_image) {
+    const Address depth_address = depth_stencil.depth_data.address();
+    const auto depth_it = depth_address_lookup.find(depth_address);
+    const auto color_it = color_address_lookup.find(depth_address);
+    if (!depth_address || !ds_image || depth_it == depth_address_lookup.end() || color_it == color_address_lookup.end())
+        return;
+    DepthStencilSurfaceCacheInfo &depth_info = *depth_it->second;
+    ColorSurfaceCacheInfo &color_info = *color_it->second;
+
+    const SceGxmDepthStencilFormat ds_format = depth_stencil.get_format();
+    const bool float_depth = ds_format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32 || ds_format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8
+        || ds_format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M || ds_format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8;
+    const SurfaceTiling ds_tiling = depth_stencil.get_type() == SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR ? SurfaceTiling::Linear : SurfaceTiling::Tiled;
+    if (!float_depth || color_info.format != SCE_GXM_COLOR_BASE_FORMAT_F32 || color_info.tiling != ds_tiling
+        || color_info.stride_bytes != depth_stencil.get_stride() * 4 || !color_info.texture.image || color_info.texture.format != vk::Format::eR32Sfloat
+        || (ds_image->format != vk::Format::eD32SfloatS8Uint && ds_image->format != vk::Format::eD32Sfloat))
+        return;
+    // only colour rendered since the depth buffer was last used, by a scene that was served its depth reads, holds what the game wrote there
+    if (color_info.last_scene_rendered <= depth_info.prev_attach_scene || color_info.missed_depth_read_scene == color_info.last_scene_rendered)
+        return;
+
+    const uint32_t width = std::min(color_info.texture.width, ds_image->width);
+    const uint32_t height = std::min(color_info.texture.height, ds_image->height);
+    const vk::DeviceSize bytes = static_cast<vk::DeviceSize>(width) * height * 4;
+    vkutil::Buffer &staging = depth_info.alias_staging;
+    if (!staging.buffer || staging.size < bytes) {
+        state.frame().destroy_queue.add_buffer(staging);
+        staging = vkutil::Buffer(bytes);
+        staging.init_buffer(vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst);
+    }
+
+    vk::CommandBuffer cmd = reinterpret_cast<VKContext *>(state.context)->prerender_cmd;
+    const vk::BufferMemoryBarrier staging_free{
+        .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = staging.buffer,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE
+    };
+    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {}, {}, staging_free, {});
+
+    const vkutil::ImageLayout color_home = color_info.texture.layout;
+    color_info.texture.transition_to(cmd, vkutil::ImageLayout::TransferSrc);
+    const vk::BufferImageCopy color_region{
+        .bufferOffset = 0,
+        .bufferRowLength = 0,
+        .bufferImageHeight = 0,
+        .imageSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, 1 },
+        .imageOffset = { 0, 0, 0 },
+        .imageExtent = { width, height, 1 }
+    };
+    cmd.copyImageToBuffer(color_info.texture.image, vk::ImageLayout::eTransferSrcOptimal, staging.buffer, color_region);
+    color_info.texture.transition_to(cmd, color_home == vkutil::ImageLayout::Undefined ? vkutil::ImageLayout::SampledImage : color_home);
+
+    const vk::BufferMemoryBarrier staging_written{
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = staging.buffer,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE
+    };
+    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {}, {}, staging_written, {});
+
+    ds_image->transition_to(cmd, vkutil::ImageLayout::TransferDst, vkutil::ds_subresource_range);
+    vk::BufferImageCopy depth_region = color_region;
+    depth_region.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eDepth;
+    cmd.copyBufferToImage(staging.buffer, ds_image->image, vk::ImageLayout::eTransferDstOptimal, depth_region);
+    ds_image->transition_to(cmd, vkutil::ImageLayout::DepthStencilReadOnly, vkutil::ds_subresource_range);
+    LOG_INFO_ONCE("Float colour surface 0x{:08X} is loaded as the depth buffer of a later scene: its values are copied into the depth", depth_address);
 }
 
 bool VKSurfaceCache::ensure_stencil_upload_pipeline() {

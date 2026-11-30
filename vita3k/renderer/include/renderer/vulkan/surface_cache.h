@@ -109,6 +109,7 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     uint32_t stride_bytes;
     uint64_t last_frame_rendered;
     uint64_t last_scene_rendered = 0;
+    uint64_t missed_depth_read_scene = 0;
     uint64_t last_frame_cpu_written = 0;
     uint64_t written_back_scene = 0;
     uint16_t rendered_w = 0;
@@ -241,6 +242,10 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     bool depth_content_stored = true;
     Address last_scene_color_addr = 0;
     uint64_t last_attached_frame = 0;
+    uint64_t last_attach_scene = 0;
+    uint64_t prev_attach_scene = 0;
+    // carries a float colour surface loaded as this depth buffer into the depth aspect
+    vkutil::Buffer alias_staging;
 
     // used when reading from this depth stencil in a shader with texture viewport enabled
     vk::ImageView depth_view = nullptr;
@@ -436,6 +441,8 @@ public:
     void note_shader_written_memory(Address address, uint32_t size);
     void load_shader_written_stencil(const SceGxmDepthStencilSurface &depth_stencil, const vkutil::Image *ds_image, MemState &mem);
     void load_depth_stencil_from_surface(const SceGxmDepthStencilSurface &load_surface, vkutil::Image *store_image);
+    void load_depth_from_aliased_color(const SceGxmDepthStencilSurface &depth_stencil, vkutil::Image *ds_image);
+    void note_depth_read_miss();
 
     void perform_pending_casts(VKContext &context, uint16_t vert_texture_count, uint16_t frag_texture_count);
     void flush_all_pending_casts();
