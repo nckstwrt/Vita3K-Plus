@@ -2574,7 +2574,8 @@ static uint32_t draw_base_vertex(const EmuEnvState &emuenv, const SceGxmProgram 
         if (!(stream_used & (1u << i)) || gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(streams[i].indexSource)))
             continue;
         const uint32_t stride = streams[i].stride;
-        step = std::max<uint32_t>(step, (stride & 3) == 0 ? 1 : (stride & 1) == 0 ? 2 : 4);
+        step = std::max<uint32_t>(step, (stride & 3) == 0 ? 1 : (stride & 1) == 0 ? 2
+                                                                                  : 4);
     }
     return static_cast<uint32_t>(min_index - min_index % step);
 }
