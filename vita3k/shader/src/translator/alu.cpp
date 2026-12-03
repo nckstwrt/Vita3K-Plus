@@ -42,6 +42,15 @@ static spv::Id postprocess_dot_result_for_store(spv::Builder &b, spv::Id dot_res
     return b.createCompositeConstruct(type_result, comps);
 }
 
+static spv::Id multiply_add_unfused(spv::Builder &b, spv::Id a, spv::Id x, spv::Id c) {
+    const spv::Id type = b.getTypeId(a);
+    const spv::Id product = b.createBinOp(spv::OpFMul, type, a, x);
+    b.addDecoration(product, spv::DecorationNoContraction);
+    const spv::Id sum = b.createBinOp(spv::OpFAdd, type, product, c);
+    b.addDecoration(sum, spv::DecorationNoContraction);
+    return sum;
+}
+
 bool USSETranslatorVisitor::vmad(
     ExtVecPredicate pred,
     Imm1 skipinv,
@@ -149,7 +158,7 @@ bool USSETranslatorVisitor::vmad(
         return false;
     }
 
-    spv::Id fma_result = m_b.createBuiltinCall(m_b.getTypeId(vsrc0), std_builtins, GLSLstd450Fma, { vsrc0, vsrc1, vsrc2 });
+    const spv::Id fma_result = multiply_add_unfused(m_b, vsrc0, vsrc1, vsrc2);
 
     store(inst.opr.dest, fma_result, write_mask, dest_repeat_offset);
     END_REPEAT()
@@ -276,7 +285,7 @@ bool USSETranslatorVisitor::vmad2(
         return false;
     }
 
-    spv::Id fma_result = m_b.createBuiltinCall(m_b.getTypeId(vsrc0), std_builtins, GLSLstd450Fma, { vsrc0, vsrc1, vsrc2 });
+    const spv::Id fma_result = multiply_add_unfused(m_b, vsrc0, vsrc1, vsrc2);
 
     store(inst.opr.dest, fma_result, dest_mask, 0);
 
@@ -1921,9 +1930,7 @@ bool USSETranslatorVisitor::vdual(
             const spv::Id first = load(ops[0], write_mask_source);
             const spv::Id second = load(ops[1], write_mask_source);
             const spv::Id third = load(ops[2], write_mask_source);
-            const spv::Id type = m_b.getTypeId(first);
-            result = m_b.createBinOp(spv::OpFMul, type, first, second);
-            result = m_b.createBinOp(spv::OpFAdd, type, result, third);
+            result = multiply_add_unfused(m_b, first, second, third);
             break;
         }
         case Opcode::FSUBFLR: {

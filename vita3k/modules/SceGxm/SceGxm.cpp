@@ -2564,6 +2564,27 @@ static void prefetch_first_draw(EmuEnvState &emuenv, const SceGxmContext &contex
     renderer::prefetch_first_draw(*emuenv.renderer, vertex_program.renderer_binding, fragment, formats.data(), context.scene_color_known ? &context.scene_color_surface : nullptr);
 }
 
+static uint32_t draw_base_vertex(const EmuEnvState &emuenv, const SceGxmProgram &program, const std::vector<SceGxmVertexStream> &streams,
+    const uint32_t stream_used, const size_t min_index) {
+    if (min_index == 0 || min_index > 0x7FFFFFFF || emuenv.renderer->current_backend != renderer::Backend::Vulkan
+        || (program.program_flags & (SCE_GXM_PROGRAM_FLAG_INDEX_USED | SCE_GXM_PROGRAM_FLAG_BUFFER_STORE)))
+        return 0;
+    uint32_t step = 1;
+    for (size_t i = 0; i < streams.size(); i++) {
+        if (!(stream_used & (1u << i)) || gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(streams[i].indexSource)))
+            continue;
+        const uint32_t stride = streams[i].stride;
+        step = std::max<uint32_t>(step, (stride & 3) == 0 ? 1 : (stride & 1) == 0 ? 2 : 4);
+    }
+    return static_cast<uint32_t>(min_index - min_index % step);
+}
+
+static Ptr<const void> stream_from_vertex(const Ptr<const void> data, const SceGxmVertexStream &stream, const uint32_t base_vertex) {
+    if (!data || base_vertex == 0 || gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(stream.indexSource)))
+        return data;
+    return Ptr<const void>(data.address() + base_vertex * stream.stride);
+}
+
 static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, const SceUID thread_id, SceGxmContext *context, SceGxmPrimitiveType primType, SceGxmIndexFormat indexType, Ptr<const void> indexData, uint32_t indexCount, uint32_t instanceCount) {
     if (!context || !indexData)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
@@ -2657,28 +2678,35 @@ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, c
     // Update vertex data. We should stores a copy of the data to pass it to GPU later, since another scene
     // may start to overwrite stuff when this scene is being processed in our queue (in case of OpenGL).
     size_t max_index = 0;
+    size_t min_index = 0;
     // the stream size is needed with memory mapping too as it bounds the guest-thread stream copy
     if (indices_ptr && indexCount > 0) {
         if (indexType == SCE_GXM_INDEX_FORMAT_U16) {
             const uint16_t *const data = static_cast<const uint16_t *>(indices_ptr);
-            max_index = *std::max_element(&data[0], &data[indexCount]);
+            const auto [lowest, highest] = std::minmax_element(&data[0], &data[indexCount]);
+            min_index = *lowest;
+            max_index = *highest;
         } else {
             const uint32_t *const data = static_cast<const uint32_t *>(indices_ptr);
-            max_index = *std::max_element(&data[0], &data[indexCount]);
+            const auto [lowest, highest] = std::minmax_element(&data[0], &data[indexCount]);
+            min_index = *lowest;
+            max_index = *highest;
         }
     }
 
-    size_t max_data_length[SCE_GXM_MAX_VERTEX_STREAMS] = {};
     std::uint32_t stream_used = 0;
+    for (const SceGxmVertexAttribute &attribute : gxm_vertex_program.attributes)
+        stream_used |= (1 << attribute.streamIndex);
+    const uint32_t base_vertex = draw_base_vertex(emuenv, vertex_program_gxp, gxm_vertex_program.streams, stream_used, min_index);
+
+    size_t max_data_length[SCE_GXM_MAX_VERTEX_STREAMS] = {};
     for (const SceGxmVertexAttribute &attribute : gxm_vertex_program.attributes) {
         const size_t attribute_size = gxm::attribute_format_size(attribute.format) * attribute.componentCount;
         const SceGxmVertexStream &stream = gxm_vertex_program.streams[attribute.streamIndex];
         const SceGxmIndexSource index_source = static_cast<SceGxmIndexSource>(stream.indexSource);
-        const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((instanceCount - 1) * stream.stride) : (max_index * stream.stride);
+        const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((instanceCount - 1) * stream.stride) : ((max_index - base_vertex) * stream.stride);
         const size_t data_length = attribute.offset + data_passed_length + attribute_size;
         max_data_length[attribute.streamIndex] = std::max<size_t>(max_data_length[attribute.streamIndex], data_length);
-
-        stream_used |= (1 << attribute.streamIndex);
     }
 
     // Copy and queue upload
@@ -2686,13 +2714,13 @@ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, c
         // Upload it
         if (stream_used & (1 << static_cast<std::uint16_t>(stream_index))) {
             const size_t data_length = max_data_length[stream_index];
-            const Ptr<const void> data = context->state.stream_data[stream_index];
+            const Ptr<const void> data = stream_from_vertex(context->state.stream_data[stream_index], gxm_vertex_program.streams[stream_index], base_vertex);
 
             renderer::set_vertex_stream(*emuenv.renderer, context->renderer.get(), stream_index, data_length, data);
         }
     }
 
-    renderer::draw(*emuenv.renderer, context->renderer.get(), primType, indexType, indexData, indexCount, instanceCount);
+    renderer::draw(*emuenv.renderer, context->renderer.get(), primType, indexType, indexData, indexCount, instanceCount, base_vertex);
 
     // increase the ringbuffer position if a default vertex or fragment buffer was reserved, we know the new position will fit in the ringbuffer
     if (context->was_vert_default_uniform_reserved) {
@@ -2780,16 +2808,23 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
     // Update vertex data. We should stores a copy of the data to pass it to GPU later, since another scene
     // may start to overwrite stuff when this scene is being processed in our queue (in case of OpenGL).
     uint32_t max_index = 0;
+    uint32_t min_index = 0;
     // the stream size is needed with memory mapping too as it bounds the guest-thread stream copy
     if (draw->vertex_count > 0) {
         if (draw->index_format == SCE_GXM_INDEX_FORMAT_U16) {
             const uint16_t *const data = draw->index_data.cast<const uint16_t>().get(emuenv.mem);
-            if (data)
-                max_index = *std::max_element(&data[0], &data[draw->vertex_count]);
+            if (data) {
+                const auto [lowest, highest] = std::minmax_element(&data[0], &data[draw->vertex_count]);
+                min_index = *lowest;
+                max_index = *highest;
+            }
         } else {
             const uint32_t *const data = draw->index_data.cast<const uint32_t>().get(emuenv.mem);
-            if (data)
-                max_index = *std::max_element(&data[0], &data[draw->vertex_count]);
+            if (data) {
+                const auto [lowest, highest] = std::minmax_element(&data[0], &data[draw->vertex_count]);
+                min_index = *lowest;
+                max_index = *highest;
+            }
         }
     }
 
@@ -2813,17 +2848,19 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
     }
     prefetch_first_draw(emuenv, *context, *vertex_program, *fragment_program, frag_textures, frag_texture_count, context->state.textures.data());
 
-    size_t max_data_length[SCE_GXM_MAX_VERTEX_STREAMS] = {};
     std::uint32_t stream_used = 0;
+    for (const SceGxmVertexAttribute &attribute : vertex_program->attributes)
+        stream_used |= (1 << attribute.streamIndex);
+    const uint32_t base_vertex = draw_base_vertex(emuenv, vertex_program_gxp, vertex_program->streams, stream_used, min_index);
+
+    size_t max_data_length[SCE_GXM_MAX_VERTEX_STREAMS] = {};
     for (const SceGxmVertexAttribute &attribute : vertex_program->attributes) {
         const size_t attribute_size = gxm::attribute_format_size(attribute.format) * attribute.componentCount;
         const SceGxmVertexStream &stream = vertex_program->streams[attribute.streamIndex];
         const SceGxmIndexSource index_source = static_cast<SceGxmIndexSource>(stream.indexSource);
-        const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((draw->instance_count - 1) * stream.stride) : (max_index * stream.stride);
+        const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((draw->instance_count - 1) * stream.stride) : ((max_index - base_vertex) * stream.stride);
         const size_t data_length = attribute.offset + data_passed_length + attribute_size;
         max_data_length[attribute.streamIndex] = std::max<size_t>(max_data_length[attribute.streamIndex], data_length);
-
-        stream_used |= (1 << attribute.streamIndex);
     }
 
     auto stream_data = draw->stream_data.get(emuenv.mem);
@@ -2832,13 +2869,13 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
         // Upload it
         if (stream_used & (1 << static_cast<std::uint16_t>(stream_index))) {
             const size_t data_length = max_data_length[stream_index];
-            const Ptr<const void> data = stream_data[stream_index];
+            const Ptr<const void> data = stream_from_vertex(stream_data[stream_index], vertex_program->streams[stream_index], base_vertex);
 
             renderer::set_vertex_stream(*emuenv.renderer, context->renderer.get(), stream_index, data_length, data);
         }
     }
 
-    renderer::draw(*emuenv.renderer, context->renderer.get(), draw->type, draw->index_format, draw->index_data, draw->vertex_count, draw->instance_count);
+    renderer::draw(*emuenv.renderer, context->renderer.get(), draw->type, draw->index_format, draw->index_data, draw->vertex_count, draw->instance_count, base_vertex);
 
     // increase the ringbuffer position if a default vertex or fragment buffer was reserved, we know the new position will fit in the ringbuffer
     // also even in a precomputed draw, this is needed as some parts of the pipeline can be not precomputed

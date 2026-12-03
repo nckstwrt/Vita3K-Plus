@@ -429,8 +429,9 @@ void set_vertex_stream(State &state, Context *ctx, const std::size_t index, cons
     renderer::add_state_set_command(ctx, renderer::GXMState::VertexStream, stream, index, data_len, static_cast<uint64_t>(~0ull));
 }
 
-void draw(State &state, Context *ctx, SceGxmPrimitiveType prim_type, SceGxmIndexFormat index_type, Ptr<const void> index_data, const std::uint32_t index_count, const std::uint32_t instance_count) {
-    renderer::add_command(ctx, renderer::CommandOpcode::Draw, nullptr, prim_type, index_type, index_data, index_count, instance_count, static_cast<uint64_t>(~0ull));
+void draw(State &state, Context *ctx, SceGxmPrimitiveType prim_type, SceGxmIndexFormat index_type, Ptr<const void> index_data, const std::uint32_t index_count, const std::uint32_t instance_count, const std::uint32_t base_vertex) {
+    static_assert(sizeof(SceGxmPrimitiveType) + sizeof(SceGxmIndexFormat) + sizeof(Ptr<const void>) + 3 * sizeof(uint32_t) + sizeof(uint64_t) <= MAX_COMMAND_DATA_SIZE);
+    renderer::add_command(ctx, renderer::CommandOpcode::Draw, nullptr, prim_type, index_type, index_data, index_count, instance_count, static_cast<uint64_t>(~0ull), base_vertex);
 }
 
 void transfer_copy(State &state, uint32_t colorKeyValue, uint32_t colorKeyMask, SceGxmTransferColorKeyMode colorKeyMode, const SceGxmTransferImage *images, SceGxmTransferType srcType, SceGxmTransferType destType) {
