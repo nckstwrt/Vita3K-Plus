@@ -39,6 +39,7 @@ struct VKRenderTarget;
 struct VKState;
 struct Viewport;
 struct PostSurfaceSyncRequest;
+struct BufferSyncRequest;
 using CallbackRequestFunction = std::function<void()>;
 
 // used for in-shader texture viewport
@@ -494,6 +495,8 @@ public:
 
     // If non-null, the return value must be sent as a PostSurfaceSyncRequest
     ColorSurfaceCacheInfo *perform_surface_sync();
+    // what the last write-back of this surface copied into the GPU's copy of guest memory
+    BufferSyncRequest scene_copy_back_request(const ColorSurfaceCacheInfo &surface) const;
 
     // Called after the render has been done
     void perform_post_surface_sync(const MemState &mem, const PostSurfaceSyncRequest &request);

@@ -868,7 +868,10 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
                     if (rect_row_count > 0 && rect_row_bytes > 0)
                         state.request_queue.push(BufferSyncRequest{ rect_start, (rect_row_count - 1) * row_stride_bytes + rect_row_bytes, row_stride_bytes, rect_row_bytes, rect_row_count });
                 } else {
-                    state.request_queue.push(BufferSyncRequest{ surface_info->data.address(), static_cast<uint32_t>(surface_info->total_bytes) });
+                    // the rest of the GPU's copy is older than guest memory
+                    const BufferSyncRequest copy_back = state.surface_cache.scene_copy_back_request(*surface_info);
+                    if (copy_back.size)
+                        state.request_queue.push(copy_back);
                 }
             }
         }

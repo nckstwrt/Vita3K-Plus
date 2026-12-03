@@ -2029,7 +2029,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
             || cached_info->tiling != tiling;
 
         if (!need_remake) {
-            if (cached_info->texture.width == width && cached_info->texture.height == height
+            if (depth_stencil->force_store && cached_info->texture.width == width && cached_info->texture.height == height
                 && (cached_info->samples_per_texel_x != samples_per_texel_x || cached_info->samples_per_texel_y != samples_per_texel_y)) {
                 LOG_INFO_ONCE("Depth-stencil surface 0x{:08X} is now filled with {}x{} samples per texel (it was {}x{})", depth_stencil->depth_data.address(),
                     samples_per_texel_x, samples_per_texel_y, cached_info->samples_per_texel_x, cached_info->samples_per_texel_y);
@@ -2867,6 +2867,26 @@ static BufferSyncRequest mirror_copy_back_request(const VKState &state, const Co
         const uint32_t row_bytes = ((align(x1, 32) - x0) >> 5) * tile_bytes;
         const uint32_t rows = (align(y1, 32) - y0) >> 5;
         return { surface.data.address() + (y0 >> 5) * row_stride + (x0 >> 5) * tile_bytes, (rows - 1) * row_stride + row_bytes, row_stride, row_bytes, rows };
+    }
+    const uint32_t row_bytes = surface.post_sync_width * bpp;
+    return { surface.data.address() + y0 * surface.stride_bytes + x0 * bpp, (surface.post_sync_height - 1) * surface.stride_bytes + row_bytes,
+        surface.stride_bytes, row_bytes, surface.post_sync_height };
+}
+
+BufferSyncRequest VKSurfaceCache::scene_copy_back_request(const ColorSurfaceCacheInfo &surface) const {
+    if (surface.post_sync_width == 0 || surface.post_sync_height == 0)
+        return {};
+    const uint32_t bpp = gxm::bits_per_pixel(surface.format) / 8;
+    const uint32_t x0 = static_cast<uint32_t>(surface.post_sync_x0);
+    const uint32_t y0 = static_cast<uint32_t>(surface.post_sync_y0);
+    if (surface.tiling == SurfaceTiling::Tiled) {
+        const uint32_t tile_bytes = 1024 * bpp;
+        const uint32_t row_stride = (align(static_cast<uint32_t>(surface.original_width), 32) >> 5) * tile_bytes;
+        const uint32_t tx0 = x0 >> 5;
+        const uint32_t ty0 = y0 >> 5;
+        const uint32_t row_bytes = ((align(x0 + surface.post_sync_width, 32) >> 5) - tx0) * tile_bytes;
+        const uint32_t rows = (align(y0 + surface.post_sync_height, 32) >> 5) - ty0;
+        return { surface.data.address() + ty0 * row_stride + tx0 * tile_bytes, (rows - 1) * row_stride + row_bytes, row_stride, row_bytes, rows };
     }
     const uint32_t row_bytes = surface.post_sync_width * bpp;
     return { surface.data.address() + y0 * surface.stride_bytes + x0 * bpp, (surface.post_sync_height - 1) * surface.stride_bytes + row_bytes,
