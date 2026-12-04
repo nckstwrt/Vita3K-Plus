@@ -350,11 +350,13 @@ void SettingsDialog::load_config() {
 
         const int gpu_idx = m_config.gpu_idx;
         const int mask = app::get_supported_memory_mapping_mask(emuenv, gpu_idx);
+        // Disabled is only offered where nothing else is (a saved value that is not listed shows Double Buffer, which is what runs)
+        const int offered = mask > 1 ? mask & ~(1 << static_cast<int>(MappingMethod::Disabled)) : mask;
 
         int current_idx = 0;
         int added = 0;
         for (const auto &m : all_methods) {
-            if ((1 << m.bit) & mask) {
+            if ((1 << m.bit) & offered) {
                 m_ui->memory_mapping_box->addItem(tr(m.label), QString::fromLatin1(m.value));
                 if (m_config.memory_mapping == m.value)
                     current_idx = added;
@@ -621,7 +623,9 @@ void SettingsDialog::build_desired_config(Config &desired) const {
     current.async_pipeline_compilation = m_ui->async_pipeline_compilation->isChecked();
     current.accurate_thread_scheduling = m_ui->accurate_thread_scheduling->isChecked();
     current.guest_cores = m_ui->guest_cores_box->currentData().toInt();
-    current.memory_mapping = m_ui->memory_mapping_box->currentData().toString().toStdString();
+    const QString mapping = m_ui->memory_mapping_box->currentData().toString();
+    const int saved_mapping_idx = m_ui->memory_mapping_box->findData(QString::fromStdString(m_config.memory_mapping));
+    current.memory_mapping = mapping == m_ui->memory_mapping_box->itemData(qMax(saved_mapping_idx, 0)).toString() ? m_config.memory_mapping : mapping.toStdString();
     current.screen_filter = m_ui->screen_filter_box->currentText().toStdString();
     current.resolution_multiplier = static_cast<float>(m_ui->resolution_upscale->value()) / 4.0f;
     current.anisotropic_filtering = 1 << m_ui->anisotropic_filter->value();

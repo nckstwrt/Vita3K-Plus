@@ -552,7 +552,8 @@ private fun GpuSettingsSection(
                 val memoryMappingTitle = stringResource(R.string.settings_gpu_memory_mapping)
                 val memoryMappingHelp = helpEntry(memoryMappingTitle, stringResource(R.string.settings_gpu_memory_mapping_desc))
                 val memoryMappingOptions = buildList {
-                    add(stringResource(R.string.settings_value_disabled) to "disabled")
+                    // Disabled is only offered where nothing else is (a saved value that is not listed shows Double Buffer, which is what runs)
+                    if (!hasSupportedMemoryMapping) add(stringResource(R.string.settings_value_disabled) to "disabled")
                     if ((supportedMemoryMappingMask and (1 shl 1)) != 0) add("Double Buffer" to "double-buffer")
                     if ((supportedMemoryMappingMask and (1 shl 2)) != 0) add("External Host" to "external-host")
                     if ((supportedMemoryMappingMask and (1 shl 3)) != 0) add("Page Table" to "page-table")

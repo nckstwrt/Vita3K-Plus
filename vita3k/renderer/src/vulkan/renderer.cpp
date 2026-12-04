@@ -1284,9 +1284,15 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
 #endif
     const std::string_view mapping_string[] = { "Disabled", "Double buffer", "External Host", "Page Table", "Native Buffer" };
 
-    if ((1 << static_cast<int>(request_mapping)) & supported_mapping_methods_mask)
+    // mapping off only runs where the GPU cannot map (a saved Disabled, a method this GPU lacks or an unknown option runs as Double Buffer)
+    const bool can_map = (supported_mapping_methods_mask & (1 << static_cast<int>(MappingMethod::DoubleBuffer))) != 0;
+    if (request_mapping != MappingMethod::Disabled && ((1 << static_cast<int>(request_mapping)) & supported_mapping_methods_mask))
         // we support the requested mapping method
         mapping_method = request_mapping;
+    else
+        mapping_method = can_map ? MappingMethod::DoubleBuffer : MappingMethod::Disabled;
+    if (mapping_method != request_mapping || (request_mapping == MappingMethod::Disabled && config_mapping != "disabled"))
+        LOG_INFO("Memory mapping option '{}' runs as {} on this GPU (Disabled only runs where the GPU cannot map memory)", config_mapping, mapping_string[static_cast<int>(mapping_method)]);
 
     // Qualcomm drivers don't like Native Buffer and Page Table so fall back to Double Buffer. Turnip is fine.
     if (is_adreno_stock && (mapping_method == MappingMethod::PageTable || mapping_method == MappingMethod::NativeBuffer)) {

@@ -571,41 +571,13 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         supportedMemoryMappingMask = supportInfo.supportedMemoryMappingMask
         customDriverLoadStatus = effectiveLoadStatus
 
-        val coercedMapping = coerceMemoryMapping(config.memoryMapping, supportInfo.supportedMemoryMappingMask)
+        // the saved mapping is kept: one this driver cannot use runs as Double Buffer (Disabled only where the GPU cannot map)
         val currentConfig = config
-        if (currentConfig.customDriverName != effectiveDriverName || currentConfig.memoryMapping != coercedMapping) {
+        if (currentConfig.customDriverName != effectiveDriverName) {
             config = currentConfig.copy().apply {
                 customDriverName = effectiveDriverName
-                memoryMapping = coercedMapping
             }
         }
-    }
-
-    private fun coerceMemoryMapping(memoryMapping: String, supportedMask: Int): String {
-        if (isMemoryMappingSupported(memoryMapping, supportedMask)) {
-            return memoryMapping
-        }
-
-        return when {
-            (supportedMask and (1 shl 1)) != 0 -> "double-buffer"
-            (supportedMask and (1 shl 2)) != 0 -> "external-host"
-            (supportedMask and (1 shl 3)) != 0 -> "page-table"
-            (supportedMask and (1 shl 4)) != 0 -> "native-buffer"
-            else -> "disabled"
-        }
-    }
-
-    private fun isMemoryMappingSupported(memoryMapping: String, supportedMask: Int): Boolean {
-        val bit = when (memoryMapping) {
-            "disabled" -> 0
-            "double-buffer" -> 1
-            "external-host" -> 2
-            "page-table" -> 3
-            "native-buffer" -> 4
-            else -> return false
-        }
-
-        return (supportedMask and (1 shl bit)) != 0
     }
 
     private fun routeKey(titleId: String?): String = titleId ?: GLOBAL_SETTINGS_ROUTE_KEY
