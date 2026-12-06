@@ -32,6 +32,8 @@ https://github.com/nckstwrt/Vita3K-Plus/releases
 - **Resident Evil Revelations 2** - Fixes freezing (JIT warmup/reuse)
 - **Sly Cooper** - Dance sequence fixes (stops it running too fast and breaking)
 - **Injustice** - Fix for crashing with Mali/Double Buffer
+- **Rayman Legends** - Freeze/crash fix when saving (at end of levels)
+- **Modnation Racer** - Fixes boost flames rendering and shadows
 - **Shin Gundam Musou** - Fix for planet rendering
 - **Gundam Bad Seed** - Black rendering effect fix
 - **Installing** - Will now tell you if the install failed or if you ran out of disk space when installing
