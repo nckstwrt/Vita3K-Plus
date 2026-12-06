@@ -403,6 +403,15 @@ uint16_t get_upload_mip(const uint16_t true_mip, const uint16_t width, const uin
 
 using namespace texture;
 
+namespace {
+size_t palette_variants_kept(const uint32_t guest_bytes, const SceGxmTextureBaseFormat base_format) {
+    const uint64_t rgba_bytes = std::max<uint64_t>(1, static_cast<uint64_t>(guest_bytes) * (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_P4 ? 8 : 4));
+    return static_cast<size_t>(std::clamp<uint64_t>((64ull << 20) / rgba_bytes, 4, 64));
+}
+
+constexpr size_t linear_indices_budget = 32u << 20;
+} // namespace
+
 TextureCache::ContentKey TextureCache::content_key(TextureGxmDataRepr shape, const uint64_t hash, const uint64_t palette_hash) {
     shape[2] = 0;
     ContentKey key;
@@ -451,14 +460,62 @@ void TextureCache::move_entry(TextureCacheInfo &info, const TextureGxmDataRepr &
 }
 
 void TextureCache::erase_key(const TextureCacheInfo &info) {
-    const auto it = texture_lookup.find(std::bit_cast<TextureGxmDataRepr>(info.texture));
+    const TextureGxmDataRepr key = std::bit_cast<TextureGxmDataRepr>(info.texture);
+    const auto it = texture_lookup.find(key);
     if (it != texture_lookup.end() && it->second == &info)
         texture_lookup.erase(it);
+    const auto family = palette_families.find(palette_family_key(key));
+    if (family != palette_families.end()) {
+        auto &variants = family->second;
+        variants.erase(std::remove(variants.begin(), variants.end(), &info), variants.end());
+        if (variants.empty())
+            palette_families.erase(family);
+    }
+}
+
+TextureGxmDataRepr TextureCache::palette_family_key(TextureGxmDataRepr key) {
+    key[3] &= ~0x03FFFFFFu;
+    return key;
+}
+
+const uint8_t *TextureCache::kept_linear_indices(LinearIndices &kept, const uint32_t mip, const uint8_t *swizzled, const uint32_t width, const uint32_t height, const uint32_t address, const MemState &mem) {
+    const uint32_t count = width * height;
+    const uint64_t hash = hash_guest_texture_bytes(mem, address, count);
+    if (mip < kept.mip_hash.size() && kept.mip_hash[mip] == hash && kept.mip_data[mip].size() == count)
+        return kept.mip_data[mip].data();
+    if (kept.mip_hash.size() <= mip) {
+        kept.mip_hash.resize(mip + 1);
+        kept.mip_data.resize(mip + 1);
+    }
+    std::vector<uint8_t> &data = kept.mip_data[mip];
+    linear_indices_bytes -= data.size();
+    data.resize(count);
+    linear_indices_bytes += count;
+    swizzled_texture_to_linear_texture(data.data(), swizzled, static_cast<uint16_t>(width), static_cast<uint16_t>(height), 8);
+    kept.mip_hash[mip] = hash;
+    return data.data();
+}
+
+void TextureCache::trim_linear_indices(const TextureGxmDataRepr &keep) {
+    while (linear_indices_bytes > linear_indices_budget) {
+        auto oldest = linear_indices.end();
+        for (auto it = linear_indices.begin(); it != linear_indices.end(); ++it)
+            if (it->first != keep && (oldest == linear_indices.end() || it->second.last_use < oldest->second.last_use))
+                oldest = it;
+        if (oldest == linear_indices.end())
+            return;
+        for (const auto &data : oldest->second.mip_data)
+            linear_indices_bytes -= data.size();
+        linear_indices.erase(oldest);
+    }
 }
 
 bool TextureCache::init(const bool hashless_texture_cache, const fs::path &texture_folder, std::string_view game_id, const size_t sampler_cache_size) {
     use_protect = hashless_texture_cache;
     content_lookup.clear();
+    palette_families.clear();
+    linear_indices.clear();
+    linear_indices_bytes = 0;
 
     // initialize the texture queue
     texture_queue.init(TextureCacheSize);
@@ -575,6 +632,16 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
         }
     }
 
+    const bool index_first = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_P8 && upload_type == 0 && (texture_type == SCE_GXM_TEXTURE_SWIZZLED || texture_type == SCE_GXM_TEXTURE_SWIZZLED_ARBITRARY);
+    LinearIndices *kept = nullptr;
+    if (index_first && upload_paletted) {
+        const auto family = palette_families.find(upload_family_key);
+        if (family != palette_families.end() && family->second.size() >= 2) {
+            kept = &linear_indices[upload_family_key];
+            kept->last_use = ++linear_indices_clock;
+        }
+    }
+
     uint32_t layout_width;
     uint32_t layout_height;
     if (gxm_texture.mip_count == 0xF && texture_type == SCE_GXM_TEXTURE_LINEAR) {
@@ -605,6 +672,7 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
 
     while (face_uploaded_count < face_total_count && org_width > 0 && org_height > 0) {
         pixels = texture_data;
+        bool unswizzled = false;
 
         SceGxmTextureBaseFormat upload_format = base_format;
         uint32_t memory_height = height;
@@ -644,8 +712,18 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
         case SCE_GXM_TEXTURE_BASE_FORMAT_P8:
             texture_data_decompressed.resize(pixels_per_stride * memory_height * 4);
             if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_P8) {
+                const uint8_t *indices = static_cast<const uint8_t *>(pixels);
+                if (kept) {
+                    indices = kept_linear_indices(*kept, mip_index, indices, pixels_per_stride, memory_height, (gxm_texture.data_addr << 2) + total_source_so_far, mem);
+                    unswizzled = true;
+                } else if (index_first) {
+                    texture_pixels_lineared.resize(pixels_per_stride * memory_height);
+                    swizzled_texture_to_linear_texture(texture_pixels_lineared.data(), indices, pixels_per_stride, memory_height, 8);
+                    indices = texture_pixels_lineared.data();
+                    unswizzled = true;
+                }
                 palette_texture_to_rgba_8(reinterpret_cast<uint32_t *>(texture_data_decompressed.data()),
-                    static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height, get_texture_palette(gxm_texture, mem));
+                    indices, pixels_per_stride, memory_height, get_texture_palette(gxm_texture, mem));
             } else {
                 palette_texture_to_rgba_4(reinterpret_cast<uint32_t *>(texture_data_decompressed.data()),
                     static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height, get_texture_palette(gxm_texture, mem));
@@ -745,7 +823,7 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             break;
         }
 
-        if (texture_type != SCE_GXM_TEXTURE_LINEAR && texture_type != SCE_GXM_TEXTURE_LINEAR_STRIDED && !gxm::is_pvrt_format(base_format)) {
+        if (!unswizzled && texture_type != SCE_GXM_TEXTURE_LINEAR && texture_type != SCE_GXM_TEXTURE_LINEAR_STRIDED && !gxm::is_pvrt_format(base_format)) {
             // Convert data to linear layout
             texture_pixels_lineared.resize(pixels_per_stride * memory_height * bytes_per_pixel);
 
@@ -816,6 +894,9 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             texture_data += total_source_so_far - source_unaligned_size;
         }
     }
+
+    if (kept)
+        trim_linear_indices(upload_family_key);
 
     // one very large texture should not keep its buffers forever
     if (texture_data_decompressed.capacity() > 32u * 1024 * 1024)
@@ -913,18 +994,37 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             configure = false;
             upload = false;
         } else {
-            // get the least recently used texture, which info_list_head points to
-            info = texture_queue.get_lru();
-            index = info->index;
-            forget_content(*info);
-            if (info->texture_size > 0) {
-                // Cache is full.
-                LOG_WARN_ONCE("Texture cache is full. Starting to replace textures");
+            TextureCacheInfo *stale = nullptr;
+            if (paletted && !import_textures && !export_textures) {
+                const auto family = palette_families.find(palette_family_key(texture_repr));
+                if (family != palette_families.end() && family->second.size() >= palette_variants_kept(texture_size, key_base_format)) {
+                    for (TextureCacheInfo *variant : family->second)
+                        if (current_frame - variant->last_use_frame >= 2 && (!stale || variant->last_use_frame < stale->last_use_frame))
+                            stale = variant;
+                }
+            }
+            if (stale) {
+                info = stale;
+                index = info->index;
+                forget_content(*info);
                 erase_key(*info);
+                configure = false;
+            } else {
+                // get the least recently used texture, which info_list_head points to
+                info = texture_queue.get_lru();
+                index = info->index;
+                forget_content(*info);
+                if (info->texture_size > 0) {
+                    // Cache is full.
+                    LOG_WARN_ONCE("Texture cache is full. Starting to replace textures");
+                    erase_key(*info);
+                }
+                configure = true;
             }
             texture_lookup[texture_repr] = info;
+            if (paletted)
+                palette_families[palette_family_key(texture_repr)].push_back(info);
 
-            configure = true;
             upload = true;
             info->texture_size = texture_size;
             info->texture = std::bit_cast<SceGxmTexture>(texture_repr);
@@ -1024,8 +1124,12 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
 
         if (importing_texture)
             import_upload_texture();
-        else
+        else {
+            upload_paletted = paletted;
+            upload_family_key = palette_family_key(texture_repr);
             upload_texture(gxm_texture, mem);
+            upload_paletted = false;
+        }
 
         if (!info->use_hash) {
             info->dirty = false;

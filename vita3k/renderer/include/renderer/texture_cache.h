@@ -156,6 +156,24 @@ public:
     void move_entry(TextureCacheInfo &info, const TextureGxmDataRepr &texture_repr, uint32_t texture_size, uint64_t hash);
     void erase_key(const TextureCacheInfo &info);
 
+    // the cached palette variants of each paletted texture
+    unordered_map_fast<TextureGxmDataRepr, std::vector<TextureCacheInfo *>> palette_families;
+    static TextureGxmDataRepr palette_family_key(TextureGxmDataRepr key);
+    bool upload_paletted = false;
+    TextureGxmDataRepr upload_family_key{};
+
+    // unswizzled indices of 8-bit paletted textures with more than one palette
+    struct LinearIndices {
+        uint64_t last_use = 0;
+        std::vector<uint64_t> mip_hash;
+        std::vector<std::vector<uint8_t>> mip_data;
+    };
+    unordered_map_fast<TextureGxmDataRepr, LinearIndices> linear_indices;
+    size_t linear_indices_bytes = 0;
+    uint64_t linear_indices_clock = 0;
+    const uint8_t *kept_linear_indices(LinearIndices &kept, uint32_t mip, const uint8_t *swizzled, uint32_t width, uint32_t height, uint32_t address, const MemState &mem);
+    void trim_linear_indices(const TextureGxmDataRepr &keep);
+
     // when use_sampler_cache is set to true, used to quickly get a cached sampler
     unordered_map_fast<uint32_t, SamplerCacheInfo *> sampler_lookup;
     lru::Queue<SamplerCacheInfo> sampler_queue;

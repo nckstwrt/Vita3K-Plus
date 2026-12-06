@@ -16,9 +16,11 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include <gxm/types.h>
 #include <renderer/functions.h>
@@ -343,6 +345,16 @@ uint32_t encode_morton(uint16_t x, uint16_t y, uint16_t width, uint16_t height) 
     return result;
 }
 
+template <size_t N>
+static void unswizzle_rows(uint8_t *dest, const uint8_t *src, const uint32_t width, const uint32_t height, const uint32_t *x_part, const uint32_t *y_part) {
+    for (uint32_t y = 0; y < height; y++) {
+        uint8_t *const row = dest + static_cast<size_t>(y) * width * N;
+        const uint32_t row_part = y_part[y];
+        for (uint32_t x = 0; x < width; x++)
+            memcpy(row + static_cast<size_t>(x) * N, src + static_cast<size_t>(x_part[x] | row_part) * N, N);
+    }
+}
+
 void swizzled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint16_t width, uint16_t height, uint8_t bits_per_pixel) {
     if (bits_per_pixel % 8 != 0) {
         // Don't support yet
@@ -352,6 +364,31 @@ void swizzled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint1
     uint8_t bytes_per_pixel = (bits_per_pixel + 7) >> 3;
     uint32_t min = std::min(width, height);
     uint32_t k = std::bit_width(min) - 1;
+
+    if (std::has_single_bit(width) && std::has_single_bit(height)) {
+        static thread_local std::vector<uint32_t> x_part;
+        static thread_local std::vector<uint32_t> y_part;
+        x_part.resize(width);
+        y_part.resize(height);
+        for (uint32_t x = 0; x < width; x++)
+            x_part[x] = (Part1By1(x & (min - 1)) << 1) | ((x >> k) << (2 * k));
+        for (uint32_t y = 0; y < height; y++)
+            y_part[y] = Part1By1(y & (min - 1)) | ((y >> k) << (2 * k));
+        switch (bytes_per_pixel) {
+        case 1:
+            return unswizzle_rows<1>(dest, src, width, height, x_part.data(), y_part.data());
+        case 2:
+            return unswizzle_rows<2>(dest, src, width, height, x_part.data(), y_part.data());
+        case 4:
+            return unswizzle_rows<4>(dest, src, width, height, x_part.data(), y_part.data());
+        case 8:
+            return unswizzle_rows<8>(dest, src, width, height, x_part.data(), y_part.data());
+        case 16:
+            return unswizzle_rows<16>(dest, src, width, height, x_part.data(), y_part.data());
+        default:
+            break;
+        }
+    }
 
     for (uint32_t i = 0; i < width * static_cast<uint32_t>(height); i++) {
         uint32_t x = decode_morton2_x(i) & (min - 1);
