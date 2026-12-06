@@ -21,6 +21,23 @@ https://github.com/nckstwrt/Vita3K-Plus/releases
 
 ## Enhancements
 
+# v1.5 - Not yet released
+- **Killzone** - PIpeline stutters reduced significantly on high-end devices
+- **Ninja Gaiden Sigma** - Fix for Rachel's hair not rendering
+- **Gran Turismo 3 - Homebrew** - Fixed graphics rendering
+- **Geten no Hana with Yume Akari - Aizouban** - Crash fix
+- **My Singing Monsters** - Graphics, RTC Clock, Dialog Text fixed
+- **Need For Speed Series - Homebrew** - Graphics fixes
+- **F1 2011** - Distance clamping fixes on Mali (fixes certain camera views)
+- **Resident Evil Revelations 2** - Fixes freezing (JIT warmup/reuse)
+- **Sly Cooper** - Dance sequence fixes (stops it running too fast and breaking)
+- **Injustice** - Fix for crashing with Mali/Double Buffer
+- **Shin Gundam Musou** - Fix for planet rendering
+- **Gundam Bad Seed** - Black rendering effect fix
+- **Installing** - Will now tell you if the install failed or if you ran out of disk space when installing
+- **Simplification** - Remove Disabled Memory Mapping, Standard Rendering Accuracy and Disabling of Surface Sync
+- **Ally X** - Crash fix for this device
+
 # v1.4 - Released 6th November 2026
 - **Battle Pentagram** - Now working with Mali
 - **UPPERS** - Was freezing in v1.3, now fixed again
