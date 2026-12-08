@@ -307,7 +307,7 @@ static void draw_bind_descriptors(VKContext &context, MemState &mem) {
 }
 
 // vertex count is only used with double buffer mapping
-static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t instance_count, uint32_t max_index, uint32_t base_vertex) {
+static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t instance_count, uint32_t max_index, int32_t vertex_offset) {
     GxmRecordState &state = context.record;
     const ProgramBinding &vertex_program = *state.vertex_program_binding;
     VertexProgram *vkvert = vertex_program.vertex_program.get();
@@ -326,6 +326,8 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
         std::array<uint32_t, SCE_GXM_MAX_VERTEX_STREAMS> shift = {};
         for (int i = 0; i < max_stream_idx; i++)
             state.vertex_streams[i].size = 0;
+        const uint32_t base_vertex = vertex_offset < 0 ? static_cast<uint32_t>(-vertex_offset) : 0;
+        const size_t last_vertex = vertex_offset < 0 ? max_index - std::min(max_index, base_vertex) : static_cast<size_t>(max_index) + vertex_offset;
 
         // same as in SceGxm.cpp
         for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
@@ -333,7 +335,7 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
             const size_t attribute_size = gxm::attribute_format_size(attribute_format) * attribute.componentCount;
             const SceGxmVertexStream &stream = vertex_program.streams[attribute.streamIndex];
             const SceGxmIndexSource index_source = static_cast<SceGxmIndexSource>(stream.indexSource);
-            const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((instance_count - 1) * stream.stride) : ((max_index - std::min(max_index, base_vertex)) * stream.stride);
+            const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((instance_count - 1) * stream.stride) : (last_vertex * stream.stride);
             const size_t data_length = attribute.offset + data_passed_length + attribute_size;
             state.vertex_streams[attribute.streamIndex].size = std::max<size_t>(state.vertex_streams[attribute.streamIndex].size, data_length);
             if (!gxm::is_stream_instancing(index_source))
@@ -519,7 +521,7 @@ static void draw_reading_split(VKContext &context, const uint32_t primitive_size
 }
 
 void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format,
-    Ptr<void> indices, size_t count, uint32_t instance_count, uint64_t index_snapshot, uint32_t base_vertex, MemState &mem, const Config &config) {
+    Ptr<void> indices, size_t count, uint32_t instance_count, uint64_t index_snapshot, int32_t vertex_offset, MemState &mem, const Config &config) {
     // the mask bit is not emulated here, so a mask-update program would just paint writing_mask over the whole target (gl/draw.cpp skips these too)
     if (!context.state.features.use_mask_bit && context.record.fragment_program_binding->is_maskupdate)
         return;
@@ -883,8 +885,7 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     }
 
     // bind the vertex streams
-    bind_vertex_streams(context, mem, instance_count, max_index, base_vertex);
-    const int32_t vertex_offset = -static_cast<int32_t>(base_vertex);
+    bind_vertex_streams(context, mem, instance_count, max_index, vertex_offset);
 
     // Turnip on Adreno 6xx: a draw with another pipeline than the previous draw waits for the draws before it
     if (context.state.wait_on_pipeline_switch && context.current_pipeline != context.last_draw_pipeline && context.record.color_surface.data) {

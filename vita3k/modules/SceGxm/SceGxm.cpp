@@ -440,6 +440,9 @@ std::string to_debug_str<SceGxmTextureFormat>(const MemState &mem, SceGxmTexture
     case SCE_GXM_TEXTURE_FORMAT_PVRTII4BPP_ABGR: return "SCE_GXM_TEXTURE_FORMAT_PVRTII4BPP_ABGR";
     case SCE_GXM_TEXTURE_FORMAT_PVRTII4BPP_1BGR: return "SCE_GXM_TEXTURE_FORMAT_PVRTII4BPP_1BGR";
 
+    case SCE_GXM_TEXTURE_FORMAT_ETC1_BGR: return "SCE_GXM_TEXTURE_FORMAT_ETC1_BGR";
+    case SCE_GXM_TEXTURE_FORMAT_ETC1_RGB: return "SCE_GXM_TEXTURE_FORMAT_ETC1_RGB";
+
     case SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR: return "SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR";
     case SCE_GXM_TEXTURE_FORMAT_UBC1_1BGR: return "SCE_GXM_TEXTURE_FORMAT_UBC1_1BGR";
 
@@ -2586,9 +2589,17 @@ static Ptr<const void> stream_from_vertex(const Ptr<const void> data, const SceG
     return Ptr<const void>(data.address() + base_vertex * stream.stride);
 }
 
+static SceGxmIndexFormat split_index_format(const SceGxmIndexFormat index_format, uint32_t &vitagl_base) {
+    vitagl_base = static_cast<uint32_t>(index_format) & 0x00FFFFFFu;
+    return static_cast<SceGxmIndexFormat>(static_cast<uint32_t>(index_format) & 0xFF000000u);
+}
+
 static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, const SceUID thread_id, SceGxmContext *context, SceGxmPrimitiveType primType, SceGxmIndexFormat indexType, Ptr<const void> indexData, uint32_t indexCount, uint32_t instanceCount) {
     if (!context || !indexData)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
+
+    uint32_t vitagl_base = 0;
+    indexType = split_index_format(indexType, vitagl_base);
 
     if (!context->state.active) {
         if (context->state.type == SCE_GXM_CONTEXT_TYPE_DEFERRED) {
@@ -2698,14 +2709,14 @@ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, c
     std::uint32_t stream_used = 0;
     for (const SceGxmVertexAttribute &attribute : gxm_vertex_program.attributes)
         stream_used |= (1 << attribute.streamIndex);
-    const uint32_t base_vertex = draw_base_vertex(emuenv, vertex_program_gxp, gxm_vertex_program.streams, stream_used, min_index);
+    const uint32_t base_vertex = vitagl_base ? 0 : draw_base_vertex(emuenv, vertex_program_gxp, gxm_vertex_program.streams, stream_used, min_index);
 
     size_t max_data_length[SCE_GXM_MAX_VERTEX_STREAMS] = {};
     for (const SceGxmVertexAttribute &attribute : gxm_vertex_program.attributes) {
         const size_t attribute_size = gxm::attribute_format_size(attribute.format) * attribute.componentCount;
         const SceGxmVertexStream &stream = gxm_vertex_program.streams[attribute.streamIndex];
         const SceGxmIndexSource index_source = static_cast<SceGxmIndexSource>(stream.indexSource);
-        const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((instanceCount - 1) * stream.stride) : ((max_index - base_vertex) * stream.stride);
+        const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((instanceCount - 1) * stream.stride) : ((max_index + vitagl_base - base_vertex) * stream.stride);
         const size_t data_length = attribute.offset + data_passed_length + attribute_size;
         max_data_length[attribute.streamIndex] = std::max<size_t>(max_data_length[attribute.streamIndex], data_length);
     }
@@ -2721,7 +2732,8 @@ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, c
         }
     }
 
-    renderer::draw(*emuenv.renderer, context->renderer.get(), primType, indexType, indexData, indexCount, instanceCount, base_vertex);
+    const int32_t vertex_offset = vitagl_base ? static_cast<int32_t>(vitagl_base) : -static_cast<int32_t>(base_vertex);
+    renderer::draw(*emuenv.renderer, context->renderer.get(), primType, indexType, indexData, indexCount, instanceCount, vertex_offset);
 
     // increase the ringbuffer position if a default vertex or fragment buffer was reserved, we know the new position will fit in the ringbuffer
     if (context->was_vert_default_uniform_reserved) {
@@ -2852,14 +2864,15 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
     std::uint32_t stream_used = 0;
     for (const SceGxmVertexAttribute &attribute : vertex_program->attributes)
         stream_used |= (1 << attribute.streamIndex);
-    const uint32_t base_vertex = draw_base_vertex(emuenv, vertex_program_gxp, vertex_program->streams, stream_used, min_index);
+    const uint32_t vitagl_base = draw->base_vertex;
+    const uint32_t base_vertex = vitagl_base ? 0 : draw_base_vertex(emuenv, vertex_program_gxp, vertex_program->streams, stream_used, min_index);
 
     size_t max_data_length[SCE_GXM_MAX_VERTEX_STREAMS] = {};
     for (const SceGxmVertexAttribute &attribute : vertex_program->attributes) {
         const size_t attribute_size = gxm::attribute_format_size(attribute.format) * attribute.componentCount;
         const SceGxmVertexStream &stream = vertex_program->streams[attribute.streamIndex];
         const SceGxmIndexSource index_source = static_cast<SceGxmIndexSource>(stream.indexSource);
-        const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((draw->instance_count - 1) * stream.stride) : ((max_index - base_vertex) * stream.stride);
+        const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((draw->instance_count - 1) * stream.stride) : ((static_cast<size_t>(max_index) + vitagl_base - base_vertex) * stream.stride);
         const size_t data_length = attribute.offset + data_passed_length + attribute_size;
         max_data_length[attribute.streamIndex] = std::max<size_t>(max_data_length[attribute.streamIndex], data_length);
     }
@@ -2876,7 +2889,8 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
         }
     }
 
-    renderer::draw(*emuenv.renderer, context->renderer.get(), draw->type, draw->index_format, draw->index_data, draw->vertex_count, draw->instance_count, base_vertex);
+    const int32_t vertex_offset = vitagl_base ? static_cast<int32_t>(vitagl_base) : -static_cast<int32_t>(base_vertex);
+    renderer::draw(*emuenv.renderer, context->renderer.get(), draw->type, draw->index_format, draw->index_data, draw->vertex_count, draw->instance_count, vertex_offset);
 
     // increase the ringbuffer position if a default vertex or fragment buffer was reserved, we know the new position will fit in the ringbuffer
     // also even in a precomputed draw, this is needed as some parts of the pipeline can be not precomputed
@@ -3443,7 +3457,7 @@ EXPORT(int, sceGxmPrecomputedDrawSetParams, SceGxmPrecomputedDraw *state, SceGxm
     }
 
     state->type = type;
-    state->index_format = index_format;
+    state->index_format = split_index_format(index_format, state->base_vertex);
     state->index_data = index_data;
     state->vertex_count = vertex_count;
     state->instance_count = 1;
@@ -3458,7 +3472,7 @@ EXPORT(int, sceGxmPrecomputedDrawSetParamsInstanced, SceGxmPrecomputedDraw *prec
     }
 
     precomputedDraw->type = primType;
-    precomputedDraw->index_format = indexType;
+    precomputedDraw->index_format = split_index_format(indexType, precomputedDraw->base_vertex);
     precomputedDraw->index_data = indexData;
     if (indexWrap == 0) {
         precomputedDraw->vertex_count = 0;
