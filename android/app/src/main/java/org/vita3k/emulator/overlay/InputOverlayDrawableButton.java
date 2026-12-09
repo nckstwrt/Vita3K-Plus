@@ -193,13 +193,7 @@ public final class InputOverlayDrawableButton
 
   public void setPressedState(boolean isPressed)
   {
-    if(mRole == InputOverlay.OVERLAY_MASK_TOUCH_SCREEN_SWITCH){
-      if(isPressed){
-        mTouchSwitchState = (mTouchSwitchState + 1) % getTouchSwitchStateCount();
-        mPressedState = mTouchSwitchState == 1;
-      }
-    } else {
+    if (mRole != InputOverlay.OVERLAY_MASK_TOUCH_SCREEN_SWITCH)
       mPressedState = isPressed;
-    }
   }
 }

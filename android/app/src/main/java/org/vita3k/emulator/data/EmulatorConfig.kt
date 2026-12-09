@@ -3,8 +3,7 @@ package org.vita3k.emulator.data
 /**
  * Mirrors the JNI-backed emulator settings object.
  *
- * All properties are exposed as @JvmField vars so the native layer can access
- * them directly after constructing this class with the no-arg constructor.
+ * Native-backed properties are exposed as @JvmField vars for access from JNI.
  */
 class EmulatorConfig {
 
@@ -43,6 +42,7 @@ class EmulatorConfig {
     @JvmField var controllerSwapTriggers: Boolean = false
     @JvmField var controllerBinds: IntArray = defaultControllerBinds()
     @JvmField var controllerAxisBinds: IntArray = defaultControllerAxisBinds()
+    internal var touchSwitchKeyCode: Int = TouchSwitchBinding.UNASSIGNED
 
     // Camera
     @JvmField var frontCameraType: Int = 2
@@ -131,6 +131,7 @@ class EmulatorConfig {
         config.controllerSwapTriggers = controllerSwapTriggers
         config.controllerBinds = controllerBinds.copyOf()
         config.controllerAxisBinds = controllerAxisBinds.copyOf()
+        config.touchSwitchKeyCode = touchSwitchKeyCode
         config.frontCameraType = frontCameraType
         config.frontCameraId = frontCameraId
         config.frontCameraImage = frontCameraImage
@@ -213,6 +214,7 @@ class EmulatorConfig {
             controllerSwapTriggers == other.controllerSwapTriggers &&
             controllerBinds.contentEquals(other.controllerBinds) &&
             controllerAxisBinds.contentEquals(other.controllerAxisBinds) &&
+            touchSwitchKeyCode == other.touchSwitchKeyCode &&
             frontCameraType == other.frontCameraType &&
             frontCameraId == other.frontCameraId &&
             frontCameraImage == other.frontCameraImage &&
@@ -292,6 +294,7 @@ class EmulatorConfig {
         result = 31 * result + controllerSwapTriggers.hashCode()
         result = 31 * result + controllerBinds.contentHashCode()
         result = 31 * result + controllerAxisBinds.contentHashCode()
+        result = 31 * result + touchSwitchKeyCode
         result = 31 * result + frontCameraType
         result = 31 * result + frontCameraId.hashCode()
         result = 31 * result + frontCameraImage.hashCode()

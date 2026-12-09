@@ -390,19 +390,22 @@ public final class InputOverlay extends SurfaceView implements OnTouchListener
           if (button.getBounds()
                   .contains((int) event.getX(pointerIndex), (int) event.getY(pointerIndex)))
           {
-            button.setPressedState(true);
             button.setTrackId(event.getPointerId(pointerIndex));
             concerned = true;
 
             if (legacyId == ButtonType.BUTTON_TOUCH_SWITCH)
-              setTouchState(button.getTouchSwitchState());
+              cycleTouchMode(button);
             else if (legacyId == ButtonType.BUTTON_TOUCH_HIDE)
             {
+              button.setPressedState(true);
               mHideOverlayButtons = !mHideOverlayButtons;
               hideToggled = true;
             }
             else
+            {
+              button.setPressedState(true);
               setButton(button.getControl(), true);
+            }
           }
           break;
         case MotionEvent.ACTION_UP:
@@ -746,6 +749,26 @@ public final class InputOverlay extends SurfaceView implements OnTouchListener
               R.drawable.joystick, R.drawable.joystick_pressed,
               ButtonType.STICK_RIGHT, ControlId.axis_right_x,
               ControlId.axis_right_y, layout, layoutBounds, mScale, mOpacity));
+  }
+
+  public void cycleTouchMode()
+  {
+    for (InputOverlayDrawableButton button : overlayButtons)
+    {
+      if (button.getLegacyId() == ButtonType.BUTTON_TOUCH_SWITCH)
+      {
+        cycleTouchMode(button);
+        return;
+      }
+    }
+  }
+
+  private void cycleTouchMode(InputOverlayDrawableButton button)
+  {
+    final int nextMode = (button.getTouchSwitchState() + 1) % button.getTouchSwitchStateCount();
+    button.setTouchSwitchState(nextMode);
+    setTouchState(nextMode);
+    invalidate();
   }
 
   public void refreshControls()
