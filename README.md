@@ -23,6 +23,7 @@ https://github.com/nckstwrt/Vita3K-Plus/releases
 
 # v1.5 - Not yet released
 - **Killzone** - PIpeline stutters reduced significantly on high-end devices
+- **Gravity Rush** - Graphics fixes
 - **Ninja Gaiden Sigma** - Fix for Rachel's hair not rendering
 - **Gran Turismo 3 - Homebrew** - Fixed graphics rendering
 - **Geten no Hana with Yume Akari - Aizouban** - Crash fix
@@ -35,7 +36,8 @@ https://github.com/nckstwrt/Vita3K-Plus/releases
 - **Rayman Legends** - Freeze/crash fix when saving (at end of levels)
 - **Modnation Racer** - Fixes boost flames rendering and shadows
 - **Shin Gundam Musou** - Fix for planet rendering
-- **Gundam Bad Seed** - Black rendering effect fix
+- **Gundam Seed** - Black rendering effect fix
+- **Deus Ex: The Fall** - Trigger and graphics fixes
 - **Installing** - Will now tell you if the install failed or if you ran out of disk space when installing
 - **Simplification** - Remove Disabled Memory Mapping, Standard Rendering Accuracy and Disabling of Surface Sync
 - **Ally X** - Crash fix for this device
