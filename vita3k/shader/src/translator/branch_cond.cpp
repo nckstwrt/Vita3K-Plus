@@ -252,7 +252,8 @@ spv::Id USSETranslatorVisitor::vtst_impl(Instruction inst, ExtPredicate pred, in
     // 0 - alway pass
     // 1 - zero
     // 2 - non-zero
-    const bool compare_include_equal = (zero_test == 1);
+    // the sign test reads only the sign bit, so a positive test without a zero test also passes zero
+    const bool compare_include_equal = (zero_test == 1) || (zero_test == 0 && sign_test == 2);
 
     // Sign test number
 

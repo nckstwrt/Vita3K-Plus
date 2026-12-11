@@ -74,6 +74,9 @@ EXPORT(int, sceCtrlGetControllerPortInfo, SceCtrlPortInfo *info) {
     for (int i = 0; i < SCE_CTRL_MAX_WIRELESS_NUM; i++) {
         info->port[i + 1] = (emuenv.cfg.current_config.pstv_mode && !emuenv.ctrl.free_ports[i]) ? get_type_of_controller(emuenv.ctrl, i) : SCE_CTRL_TYPE_UNPAIRED;
     }
+    // the keyboard plays as controller 1 in PS TV mode
+    if (emuenv.cfg.current_config.pstv_mode && info->port[1] == SCE_CTRL_TYPE_UNPAIRED)
+        info->port[1] = SCE_CTRL_TYPE_DS3;
     return 0;
 }
 
@@ -107,6 +110,8 @@ EXPORT(int, sceCtrlGetWirelessControllerInfo, SceCtrlWirelessControllerInfo *pIn
         CtrlState &state = emuenv.ctrl;
         for (auto i = 0; i < state.controllers_num; i++)
             pInfo->connected[i] = SCE_CTRL_WIRELESS_INFO_CONNECTED;
+        // the keyboard plays as controller 1 in PS TV mode
+        pInfo->connected[0] = SCE_CTRL_WIRELESS_INFO_CONNECTED;
     }
 
     return 0;
