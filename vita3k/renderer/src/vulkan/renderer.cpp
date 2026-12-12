@@ -749,6 +749,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             .depthClamp = enable_depth_clamp ? physical_device_features.depthClamp : VK_FALSE,
             .fillModeNonSolid = physical_device_features.fillModeNonSolid,
             .wideLines = physical_device_features.wideLines,
+            .largePoints = physical_device_features.largePoints,
             .samplerAnisotropy = physical_device_features.samplerAnisotropy,
             .occlusionQueryPrecise = physical_device_features.occlusionQueryPrecise,
             .vertexPipelineStoresAndAtomics = physical_device_features.vertexPipelineStoresAndAtomics,

@@ -55,6 +55,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 // don't use the dispatch version, because we always hash a small amount
 // with a known size
@@ -533,7 +536,30 @@ void PipelineCache::stop_compile_workers(bool drain) {
 // magic number put at the beginning of the pipeline cache file
 constexpr uint32_t pipeline_cache_magic = 0xBEEF4321;
 
+static bool renderdoc_attached() {
+    static const bool attached = [] {
+#ifdef _WIN32
+        return GetModuleHandleW(L"renderdoc.dll") != nullptr;
+#else
+#ifdef __ANDROID__
+        void *handle = dlopen("libVkLayer_GLES_RenderDoc.so", RTLD_NOW | RTLD_NOLOAD);
+#else
+        void *handle = dlopen("librenderdoc.so", RTLD_NOW | RTLD_NOLOAD);
+#endif
+        if (handle)
+            dlclose(handle);
+        return handle != nullptr;
+#endif
+    }();
+    return attached;
+}
+
 void PipelineCache::read_pipeline_cache() {
+    if (renderdoc_attached()) {
+        LOG_INFO("RenderDoc is attached: the pipeline cache file is not loaded or saved this session, so its captures can be opened");
+        return;
+    }
+
     const std::string pipeline_cache_name = fmt::format("pipeline-cache-vk{}.dat", shader::CURRENT_VERSION);
     const fs::path path = state.shaders_path / pipeline_cache_name;
 
@@ -645,6 +671,9 @@ void PipelineCache::write_pipeline_cache(const std::vector<uint64_t> &keys) {
         shader_cache_copy = state.shaders_cache_hashs;
     }
     renderer::save_shaders_cache_hashs(state, shader_cache_copy);
+
+    if (renderdoc_attached())
+        return;
 
     const std::vector<uint8_t> pipeline_data = state.device.getPipelineCacheData(pipeline_cache);
     if (pipeline_data.empty())
