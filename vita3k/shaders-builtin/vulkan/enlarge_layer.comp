@@ -1,0 +1,59 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Enlarges a layer drawn against a low-resolution depth buffer (every pixel takes the layer pixels of its own depth)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer PixelDepths {
+    float depths[];
+};
+
+layout(set = 0, binding = 0) uniform sampler2D layer;
+layout(set = 0, binding = 1) uniform sampler2D layer_depth;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D enlarged;
+
+layout(push_constant) uniform Parameters {
+    uvec2 depths_address;
+    ivec2 size;
+    ivec2 under; // pixels under a layer pixel
+} params;
+
+float gather(const ivec2 first, const vec2 inside, const int from, const int to, const bool bilinear, const float depth, out vec4 result) {
+    const ivec2 last = textureSize(layer, 0) - 1;
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    float best = 0.0;
+    for (int y = from; y <= to; y++) {
+        for (int x = from; x <= to; x++) {
+            const ivec2 texel = clamp(first + ivec2(x, y), ivec2(0), last);
+            const vec2 away = abs(vec2(x, y) - inside);
+            const float place = bilinear ? max((1.0 - away.x) * (1.0 - away.y), 0.02) : exp(-dot(away, away));
+            // 1 - depth goes with 1 / distance
+            const float apart = max(abs(texelFetch(layer_depth, texel, 0).r - depth) - 1.0 / 32768.0, 0.0) / max(1.0 - depth, 1.0e-6);
+            const float match = 1.0 / (1.0 + 2500.0 * apart * apart);
+            best = max(best, match);
+            sum += texelFetch(layer, texel, 0) * (place * match);
+            total += place * match;
+        }
+    }
+    result = sum / total;
+    return best;
+}
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, params.size)))
+        return;
+
+    const float depth = clamp(PixelDepths(params.depths_address).depths[pixel.y * params.size.x + pixel.x], 0.0, 1.0);
+    const vec2 position = (vec2(pixel) + 0.5) / vec2(params.under) - 0.5;
+    const ivec2 first = ivec2(floor(position));
+    const vec2 inside = position - vec2(first);
+
+    vec4 colour;
+    if (gather(first, inside, 0, 1, true, depth, colour) < 0.1)
+        gather(first, inside, -1, 2, false, depth, colour);
+    imageStore(enlarged, pixel, colour);
+}

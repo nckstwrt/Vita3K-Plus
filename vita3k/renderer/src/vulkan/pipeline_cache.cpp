@@ -887,6 +887,10 @@ static Sha256Hash shader_cache_key(const SceGxmProgram *program, const Sha256Has
         hash[6] ^= 0x75;
         version_suffix += "u";
     }
+    if (!is_vertex && shader::usse::derives_depth_from_memory(*program)) {
+        hash[8] ^= 0xD7;
+        version_suffix += "d";
+    }
     if (is_vertex && shader::emulates_vertex_stores(*program, features)) {
         hash[7] ^= hints.vertex_store_pass ? 0x5E : 0x4E;
         version_suffix += hints.vertex_store_pass ? fmt::format("w{}", features.vertex_store_slots) : std::string("n");

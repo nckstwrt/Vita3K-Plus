@@ -239,6 +239,8 @@ int get_uniform_buffer_sizes(const SceGxmProgram &program, UniformBufferSizes &s
 
 std::uint32_t get_dynamic_uniform_buffers(const SceGxmProgram &program);
 std::uint32_t get_written_uniform_buffers(const SceGxmProgram &program);
+// loads memory at addresses computed from its position and writes a depth
+bool derives_depth_from_memory(const SceGxmProgram &program);
 
 bool writes_depth(const SceGxmProgram &program);
 

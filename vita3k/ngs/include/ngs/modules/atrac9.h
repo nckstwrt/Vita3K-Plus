@@ -91,8 +91,9 @@ struct Atrac9LogicalState : public ModuleLogicalState {
     uint32_t diag_ring_next = 0;
     // INTERNAL
     int8_t current_loop_count = 0;
-    // tracks which config the saved decoder history belongs to
+    // the config of the playing sound (0 until a valid one was read)
     uint32_t decoder_config = 0;
+    uint32_t header_errors = 0;
     // preserve the decoder's MDCT history so the runtime decoder can be rebuilt
     Atrac9DecoderSavedState saved_state{};
     bool lead_in_pending = false;

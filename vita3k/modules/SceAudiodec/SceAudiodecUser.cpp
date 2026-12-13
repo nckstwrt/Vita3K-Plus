@@ -29,7 +29,7 @@ TRACY_MODULE_NAME(SceAudiodecUser);
 enum {
     SCE_AUDIODEC_ERROR_API_FAIL = 0x807F0000,
     SCE_AUDIODEC_ERROR_INVALID_TYPE = 0x807F0002,
-    SCE_AUDIODEC_AT9_ERROR_INVALID_CONFIG = 0x807F2001,
+    SCE_AUDIODEC_AT9_ERROR_INVALID_CONFIG = 0x807F2000,
     SCE_AUDIODEC_ERROR_INVALID_POINTER = 0x807F0004,
     SCE_AUDIODEC_ERROR_NOT_INITIALIZED = 0x807F0005,
     SCE_AUDIODEC_ERROR_INVALID_HANDLE = 0x807F0009,
@@ -153,6 +153,10 @@ static int create_decoder(EmuEnvState &emuenv, SceAudiodecCtrl *ctrl, SceAudiode
     switch (codec) {
     case SCE_AUDIODEC_TYPE_AT9: {
         SceAudiodecInfoAt9 &info = ctrl->info.get(emuenv.mem)->at9;
+        if (!Atrac9DecoderState::is_valid_config(info.config_data)) {
+            LOG_ERROR("Invalid ATRAC9 config data {:#010x}.", info.config_data);
+            return SCE_AUDIODEC_AT9_ERROR_INVALID_CONFIG;
+        }
         DecoderPtr decoder = std::make_shared<Atrac9DecoderState>(info.config_data);
         state->decoders[handle] = decoder;
 

@@ -213,6 +213,7 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     context.draw_rect_y0 = INT32_MAX;
     context.draw_rect_x1 = 0;
     context.draw_rect_y1 = 0;
+    context.main_viewport_lead = 0;
 
     context.half_pixel_fill_cols = 0;
     context.half_pixel_fill_rows = 0;
@@ -323,6 +324,7 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     state.surface_cache.set_render_target(rt);
 
     context.start_recording(true);
+    state.surface_cache.load_shader_written_depth(scene_ex_load_surface);
 
     bool force_load = context.record.depth_stencil_surface.force_load;
     bool force_store = context.record.depth_stencil_surface.force_store;
@@ -364,10 +366,8 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     else if (ds_surface_fin != nullptr && depth_load && framebuffer.ds_image)
         state.surface_cache.load_depth_from_aliased_color(*ds_surface_fin, framebuffer.ds_image);
 
-    // the GPU loads a force-loaded depth/stencil from memory
-    constexpr bool load_shader_written_stencil = true;
-    if (load_shader_written_stencil && ds_surface_fin != nullptr && stencil_load)
-        state.surface_cache.load_shader_written_stencil(scene_ex_loads_other_surface ? scene_ex_load_surface : *ds_surface_fin, framebuffer.ds_image, mem);
+    if (ds_surface_fin != nullptr && stencil_load)
+        state.surface_cache.load_stencil_from_memory(scene_ex_loads_other_surface ? scene_ex_load_surface : *ds_surface_fin, framebuffer.ds_image, mem);
 
     // make sure we are not keeping any texture from the previous pass
     // (textures can be still bound even though they are not used)

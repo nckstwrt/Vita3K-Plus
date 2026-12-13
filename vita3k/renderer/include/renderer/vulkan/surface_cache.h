@@ -29,8 +29,13 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <unordered_set>
 
 struct SwsContext;
+
+namespace renderer {
+struct FragmentProgram;
+}
 
 namespace renderer::vulkan {
 
@@ -164,6 +169,17 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     // game wrote the surface's memory with the CPU while the surface sat idle
     std::unique_ptr<vkutil::Buffer> upload_buffer;
 
+    vk::Extent2D drawn_viewport;
+    std::unique_ptr<vkutil::Buffer> upscaled_copy;
+    uint64_t upscaled_copy_scene = 0;
+
+    // the depth buffer it was last drawn against if that was derived from a picture
+    Address layer_depth = 0;
+    uint64_t layer_scene = 0;
+    std::unique_ptr<vkutil::Image> enlarged;
+    vk::ImageView enlarged_from = nullptr;
+    uint64_t enlarged_scene = 0;
+
     // pointer shared with the memory trap indicating if this surface sync is needed
     std::shared_ptr<bool> need_surface_sync;
 
@@ -228,6 +244,20 @@ struct StencilTextureCopy {
     uint64_t scene_timestamp = 0;
 };
 
+// the depth of every pixel of the upscaled picture a depth buffer was derived from
+struct PixelDepths {
+    vkutil::Buffer buffer;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    // pixels of the picture under a pixel of the depth buffer
+    uint32_t under_x = 0;
+    uint32_t under_y = 0;
+    uint64_t scene = 0;
+    vkutil::Image image;
+    uint64_t image_scene = 0;
+    Address layer = 0;
+};
+
 struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     SceGxmDepthStencilSurface surface;
     // dimensions of the depth buffer in memory
@@ -247,6 +277,9 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     uint64_t prev_attach_scene = 0;
     // carries a float colour surface loaded as this depth buffer into the depth aspect
     vkutil::Buffer alias_staging;
+    vkutil::Buffer upscaled_store;
+    bool upscaled_store_written = false;
+    std::unique_ptr<PixelDepths> pixel_depths;
 
     // used when reading from this depth stencil in a shader with texture viewport enabled
     vk::ImageView depth_view = nullptr;
@@ -283,6 +316,27 @@ struct SurfaceRetrieveResult {
     vkutil::Image *base_image;
     vkutil::Image *raw_image = nullptr;
     vk::ImageView storage_view = nullptr;
+};
+
+struct UpscaledCopy {
+    uint64_t address = 0;
+    uint32_t offset = 0;
+    uint32_t surface_stride = 1;
+    uint32_t stride = 0;
+    uint16_t texel_bytes = 0;
+    uint16_t rows = 0;
+    // surface pixels per target pixel (16.16)
+    uint32_t ratio_x = 0;
+    uint32_t ratio_y = 0;
+};
+
+// for use with the enlarge_layer shader
+struct EnlargePushConstants {
+    uint64_t depths_address;
+    uint32_t width;
+    uint32_t height;
+    uint32_t under_x;
+    uint32_t under_y;
 };
 
 // for use with the surface_cast_reinterpret shader
@@ -394,9 +448,27 @@ private:
     bool stencil_upload_unavailable = false;
     uint32_t stencil_upload_refusals = 0;
     std::vector<std::pair<Address, uint32_t>> shader_written_memory;
+    std::unordered_set<Address> gpu_written_stencils;
 
     bool ensure_stencil_upload_pipeline();
     bool ensure_stencil_upload_scratch(vk::DeviceSize size);
+    void upload_guest_samples(DepthStencilSurfaceCacheInfo &info, vk::ImageAspectFlagBits aspect, uint64_t device_address, uint32_t sample_bytes, bool upscaled = false);
+    UpscaledCopy upscaled_copy(VKContext &context, Address address, bool is_store);
+
+    vk::ShaderModule enlarge_shader = nullptr;
+    vk::DescriptorSetLayout enlarge_desc_layout = nullptr;
+    vk::PipelineLayout enlarge_pipeline_layout = nullptr;
+    vk::Pipeline enlarge_pipeline = nullptr;
+    vk::Sampler enlarge_sampler = nullptr;
+    vk::DescriptorPool enlarge_desc_pool = nullptr;
+    std::vector<vk::DescriptorSet> enlarge_desc_sets;
+    uint32_t enlarge_desc_idx = 0;
+    bool enlarge_unavailable = false;
+    bool has_pixel_depths = false;
+
+    bool ensure_enlarge_pipeline();
+    uint64_t prepare_pixel_depths(VKContext &context, DepthStencilSurfaceCacheInfo &depth, uint32_t under_x, uint32_t under_y);
+    void record_enlarged_layer(vk::CommandBuffer cmd_buffer, ColorSurfaceCacheInfo &layer, DepthStencilSurfaceCacheInfo &depth);
     std::optional<TextureLookupResult> retrieve_depth_as_rgba_alias(const SceGxmTexture &texture, TextureViewport *texture_viewport, DepthStencilSurfaceCacheInfo &cached_info,
         uint32_t offset_bytes, SurfaceTiling tiling, uint32_t stride_samples, uint32_t width, uint32_t height);
     TextureLookupResult stencil_as_texture(DepthStencilSurfaceCacheInfo &info, vkutil::Image &source, const SceGxmTexture &gxm_texture, Address surface_address);
@@ -440,7 +512,10 @@ public:
     bool try_transfer_depth_gpu(Address src_address, Address dst_address, uint32_t width, uint32_t height);
 
     void note_shader_written_memory(Address address, uint32_t size);
-    void load_shader_written_stencil(const SceGxmDepthStencilSurface &depth_stencil, const vkutil::Image *ds_image, MemState &mem);
+    void load_shader_written_depth(const SceGxmDepthStencilSurface &loaded);
+    void fill_upscaled_table(VKContext &context, const FragmentProgram &program, uint16_t first_entry);
+    void enlarge_layer(VKContext &context, Address address, TextureLookupResult &result);
+    void load_stencil_from_memory(const SceGxmDepthStencilSurface &depth_stencil, const vkutil::Image *ds_image, MemState &mem);
     void load_depth_stencil_from_surface(const SceGxmDepthStencilSurface &load_surface, vkutil::Image *store_image);
     void load_depth_from_aliased_color(const SceGxmDepthStencilSurface &depth_stencil, vkutil::Image *ds_image);
     void note_depth_read_miss();

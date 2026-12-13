@@ -104,6 +104,9 @@ struct SpirvShaderParameters {
     // number of entries in the buffer_addresses[] uniform array
     int buffer_count = 0;
 
+    // first entry about upscaled copies in buffer_addresses[] (0 = none)
+    int upscaled_table = 0;
+
     // when using a thread, texture or literal buffer, if not -1, this fields contain the sa register
     // with the matching address, this assumes of course that this address is not copied somewhere
     // else and that this register is not overwritten

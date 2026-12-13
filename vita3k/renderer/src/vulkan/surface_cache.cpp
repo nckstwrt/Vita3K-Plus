@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <mem/functions.h>
 #include <util/align.h>
 #include <util/log.h>
@@ -453,6 +454,19 @@ void VKSurfaceCache::destroy_surface(ColorSurfaceCacheInfo &info) {
         destroy_queue.add_buffer(*info.upload_buffer);
         info.upload_buffer.reset();
     }
+    if (info.upscaled_copy) {
+        destroy_queue.add_buffer(*info.upscaled_copy);
+        info.upscaled_copy.reset();
+    }
+    info.upscaled_copy_scene = 0;
+    info.drawn_viewport = vk::Extent2D();
+    if (info.enlarged) {
+        destroy_queue.add_image(*info.enlarged);
+        info.enlarged.reset();
+    }
+    info.layer_depth = 0;
+    info.layer_scene = 0;
+    info.enlarged_scene = 0;
 }
 
 void VKSurfaceCache::destroy_surface(DepthStencilSurfaceCacheInfo &info) {
@@ -469,6 +483,14 @@ void VKSurfaceCache::destroy_surface(DepthStencilSurfaceCacheInfo &info) {
     }
     info.stencil_copies.clear();
     destroy_queue.add_buffer(info.alias_staging);
+    destroy_queue.add_buffer(info.upscaled_store);
+    info.upscaled_store_written = false;
+    if (info.pixel_depths) {
+        destroy_queue.add_buffer(info.pixel_depths->buffer);
+        if (info.pixel_depths->image.image)
+            destroy_queue.add_image(info.pixel_depths->image);
+        info.pixel_depths.reset();
+    }
 
     destroy_queue.add(info.depth_view);
     destroy_queue.add(info.stencil_view);
@@ -543,6 +565,10 @@ void VKSurfaceCache::cleanup() {
             info.copy_buffer->destroy();
         if (info.upload_buffer)
             info.upload_buffer->destroy();
+        if (info.upscaled_copy)
+            info.upscaled_copy->destroy();
+        if (info.enlarged)
+            info.enlarged->destroy();
 
         info.texture.destroy();
     }
@@ -575,6 +601,12 @@ void VKSurfaceCache::cleanup() {
                 state.device.destroy(info.stored_stencil_view);
             info.stored_copy->destroy();
             info.stored_copy.reset();
+        }
+        info.upscaled_store.destroy();
+        if (info.pixel_depths) {
+            info.pixel_depths->buffer.destroy();
+            info.pixel_depths->image.destroy();
+            info.pixel_depths.reset();
         }
 
         info.texture.destroy();
@@ -623,7 +655,25 @@ void VKSurfaceCache::cleanup() {
         stencil_upload_shader = nullptr;
         stencil_upload_scratch.destroy();
     }
+
+    if (enlarge_shader) {
+        state.device.destroy(enlarge_pipeline);
+        state.device.destroy(enlarge_pipeline_layout);
+        state.device.destroy(enlarge_desc_layout);
+        state.device.destroy(enlarge_desc_pool);
+        state.device.destroy(enlarge_sampler);
+        state.device.destroy(enlarge_shader);
+        enlarge_pipeline = nullptr;
+        enlarge_pipeline_layout = nullptr;
+        enlarge_desc_layout = nullptr;
+        enlarge_desc_pool = nullptr;
+        enlarge_desc_sets.clear();
+        enlarge_sampler = nullptr;
+        enlarge_shader = nullptr;
+    }
+    has_pixel_depths = false;
     shader_written_memory.clear();
+    gpu_written_stencils.clear();
 
     for (auto &[cube_address, cube] : cube_textures)
         cube.texture.destroy();
@@ -732,6 +782,7 @@ void VKSurfaceCache::note_scene_draw_rect(int32_t x0, int32_t y0, int32_t x1, in
     info.scene_y0 = info.scene_y1 = 0;
     if (x1 <= x0 || y1 <= y0)
         return;
+    info.drawn_viewport = reinterpret_cast<VKContext *>(state.context)->main_viewport;
     const float inv = 1.0f / state.res_multiplier;
     info.scene_x0 = std::clamp<int32_t>(static_cast<int32_t>(std::floor(x0 * inv)), 0, info.original_width);
     info.scene_y0 = std::clamp<int32_t>(static_cast<int32_t>(std::floor(y0 * inv)), 0, info.original_height);
@@ -1859,6 +1910,9 @@ void VKSurfaceCache::snapshot_stored_depth(DepthStencilSurfaceCacheInfo &info) {
 }
 
 bool VKSurfaceCache::begin_ds_scene_depth_check(const SceGxmDepthStencilSurface &depth_stencil, bool this_scene_stores, Address scene_color_addr) {
+    if (this_scene_stores && depth_stencil.stencil_data)
+        gpu_written_stencils.insert(depth_stencil.stencil_data.address());
+
     DepthStencilSurfaceCacheInfo *cached_info = nullptr;
     if (depth_stencil.depth_data) {
         auto it = depth_address_lookup.find(depth_stencil.depth_data.address());
@@ -3983,9 +4037,405 @@ uint32_t clamp_to_mapping(const VKState &state, const Address address, const uin
     return static_cast<uint32_t>(std::min<uint64_t>(size, static_cast<uint64_t>(mapping->first) + mapping->second.size - address));
 }
 
-// The GPU loads a force-loaded depth/stencil from memory, so a stencil plane that programs stored to is copied into the image
-void VKSurfaceCache::load_shader_written_stencil(const SceGxmDepthStencilSurface &depth_stencil, const vkutil::Image *ds_image, MemState &mem) {
-    if (shader_written_memory.empty() || !depth_stencil.stencil_data)
+void VKSurfaceCache::upload_guest_samples(DepthStencilSurfaceCacheInfo &info, const vk::ImageAspectFlagBits aspect, const uint64_t device_address, const uint32_t sample_bytes, const bool upscaled) {
+    const bool is_depth = aspect == vk::ImageAspectFlagBits::eDepth;
+    const uint32_t src_width = upscaled ? info.texture.width : std::min(static_cast<uint32_t>(info.memory_width), info.stride_samples);
+    const uint32_t src_height = upscaled ? info.texture.height : static_cast<uint32_t>(info.memory_height);
+    const uint32_t src_stride = (upscaled ? info.texture.width : info.stride_samples) * sample_bytes;
+    const uint32_t dst_width = std::min(info.texture.width, static_cast<uint32_t>(std::lround(info.memory_width * state.res_multiplier / info.samples_per_texel_x)));
+    const uint32_t dst_height = std::min(info.texture.height, static_cast<uint32_t>(std::lround(info.memory_height * state.res_multiplier / info.samples_per_texel_y)));
+    const vk::DeviceSize staged_bytes = align(static_cast<vk::DeviceSize>(dst_width) * dst_height * (is_depth ? 4 : 1), 4);
+    if (dst_width == 0 || dst_height == 0 || !ensure_stencil_upload_scratch(staged_bytes))
+        return;
+
+    vk::CommandBuffer cmd_buffer = reinterpret_cast<VKContext *>(state.context)->prerender_cmd;
+    // the stores of earlier scenes and the previous upload's copy
+    const vk::MemoryBarrier before{
+        .srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferRead,
+        .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite
+    };
+    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eComputeShader, {}, before, {}, {});
+    cmd_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, stencil_upload_pipeline);
+    cmd_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, stencil_upload_pipeline_layout, 0, stencil_upload_desc_set, {});
+    const uint32_t output_kind = !is_depth ? 0 : (info.texture.format == vk::Format::eD32SfloatS8Uint ? 1 : 2);
+    const std::array<uint32_t, 10> params{ static_cast<uint32_t>(device_address & ~uint64_t(3)), static_cast<uint32_t>(device_address >> 32),
+        static_cast<uint32_t>(device_address & 3), src_stride, src_width, src_height, dst_width, dst_height, sample_bytes, output_kind };
+    cmd_buffer.pushConstants(stencil_upload_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params), params.data());
+    const uint32_t groups = static_cast<uint32_t>((staged_bytes / 4 + 63) / 64);
+    const uint32_t groups_x = std::min(groups, state.physical_device_properties.limits.maxComputeWorkGroupCount[0]);
+    cmd_buffer.dispatch(groups_x, (groups + groups_x - 1) / groups_x, 1);
+    const vk::MemoryBarrier staged{
+        .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+        .dstAccessMask = vk::AccessFlagBits::eTransferRead
+    };
+    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, {}, staged, {}, {});
+    info.texture.transition_to(cmd_buffer, vkutil::ImageLayout::TransferDst, vkutil::ds_subresource_range);
+    const vk::BufferImageCopy region{
+        .bufferOffset = 0,
+        .bufferRowLength = dst_width,
+        .bufferImageHeight = dst_height,
+        .imageSubresource = { aspect, 0, 0, 1 },
+        .imageOffset = { 0, 0, 0 },
+        .imageExtent = { dst_width, dst_height, 1 }
+    };
+    cmd_buffer.copyBufferToImage(stencil_upload_scratch.buffer, info.texture.image, vk::ImageLayout::eTransferDstOptimal, region);
+    info.texture.transition_to(cmd_buffer, vkutil::ImageLayout::DepthStencilReadOnly, vkutil::ds_subresource_range);
+}
+
+static bool is_linear_s8d24(const DepthStencilSurfaceCacheInfo &info) {
+    return info.texture.image && info.surface.get_format() == SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24 && info.tiling == SurfaceTiling::Linear
+        && (info.texture.format == vk::Format::eD32SfloatS8Uint || info.texture.format == vk::Format::eD24UnormS8Uint);
+}
+
+static void make_room(VKState &state, vkutil::Buffer &buffer, const vk::DeviceSize bytes, const vk::BufferUsageFlags extra_usage) {
+    if (buffer.buffer && buffer.size >= bytes)
+        return;
+    state.frame().destroy_queue.add_buffer(buffer);
+    buffer = vkutil::Buffer(bytes);
+    buffer.init_buffer(vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress | extra_usage);
+}
+
+UpscaledCopy VKSurfaceCache::upscaled_copy(VKContext &context, const Address address, const bool is_store) {
+    const vk::Extent2D target = context.last_viewport;
+    if (address == 0 || target.width == 0 || target.height == 0)
+        return {};
+
+    const auto ratio = [](const uint32_t surface_pixels, const uint32_t target_pixels) {
+        return static_cast<uint32_t>((static_cast<uint64_t>(surface_pixels) << 16) / target_pixels);
+    };
+    constexpr vk::DeviceSize slack = 256;
+
+    if (is_store) {
+        const auto depth = depth_address_lookup.find(address);
+        if (depth == depth_address_lookup.end() || !is_linear_s8d24(*depth->second))
+            return {};
+        DepthStencilSurfaceCacheInfo &info = *depth->second;
+        if (info.texture.width < target.width || info.texture.height < target.height)
+            return {};
+        const uint32_t stride = info.texture.width * 4;
+        make_room(state, info.upscaled_store, static_cast<vk::DeviceSize>(stride) * info.texture.height + slack, {});
+        info.upscaled_store_written = true;
+        return { state.device.getBufferAddress({ .buffer = info.upscaled_store.buffer }), 0, info.stride_samples * 4, stride, 4, static_cast<uint16_t>(info.texture.height), 1 << 16, 1 << 16 };
+    }
+
+    auto it = color_address_lookup.upper_bound(address);
+    if (it == color_address_lookup.begin())
+        return {};
+    --it;
+    ColorSurfaceCacheInfo &info = *it->second;
+    if (address - it->first >= info.total_bytes)
+        return {};
+    const vkutil::Image &image = (info.raw_image && !info.content_is_blended) ? *info.raw_image : info.texture;
+    const uint32_t texel_bytes = gxm::bits_per_pixel(info.format) / 8;
+    if (&info == last_written_surface || info.last_frame_rendered + MAX_FRAMES_RENDERING <= state.frame_timestamp
+        || info.tiling != SurfaceTiling::Linear || !image.image || vk::blockSize(image.format) != texel_bytes || texel_bytes < 4 || !std::has_single_bit(texel_bytes)
+        || info.drawn_viewport.width < target.width || info.drawn_viewport.height < target.height)
+        return {};
+
+    const uint32_t stride = image.width * texel_bytes;
+    if (info.upscaled_copy_scene != context.scene_timestamp) {
+        info.upscaled_copy_scene = context.scene_timestamp;
+        if (!info.upscaled_copy)
+            info.upscaled_copy = std::make_unique<vkutil::Buffer>();
+        make_room(state, *info.upscaled_copy, static_cast<vk::DeviceSize>(stride) * image.height + slack, vk::BufferUsageFlagBits::eTransferDst);
+
+        vk::CommandBuffer cmd_buffer = context.prerender_cmd;
+        const vk::ImageMemoryBarrier drawn{
+            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image.image,
+            .subresourceRange = vkutil::color_subresource_range
+        };
+        cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, drawn);
+        const vk::BufferImageCopy region{
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource = vkutil::color_subresource_layer,
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { image.width, image.height, 1 }
+        };
+        cmd_buffer.copyImageToBuffer(image.image, vk::ImageLayout::eGeneral, info.upscaled_copy->buffer, region);
+        const vk::MemoryBarrier copied{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead
+        };
+        cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader, {}, copied, {}, {});
+    }
+
+    return { state.device.getBufferAddress({ .buffer = info.upscaled_copy->buffer }), address - it->first, info.stride_bytes, stride, static_cast<uint16_t>(texel_bytes),
+        static_cast<uint16_t>(image.height), ratio(info.drawn_viewport.width, target.width), ratio(info.drawn_viewport.height, target.height) };
+}
+
+uint64_t VKSurfaceCache::prepare_pixel_depths(VKContext &context, DepthStencilSurfaceCacheInfo &depth, const uint32_t under_x, const uint32_t under_y) {
+    if (!depth.pixel_depths)
+        depth.pixel_depths = std::make_unique<PixelDepths>();
+    PixelDepths &depths = *depth.pixel_depths;
+    if (depths.scene != context.scene_timestamp) {
+        const vk::MemoryBarrier reused{
+            .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+            .dstAccessMask = vk::AccessFlagBits::eShaderWrite
+        };
+        context.prerender_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+            vk::PipelineStageFlagBits::eFragmentShader, {}, reused, {}, {});
+    }
+    depths.scene = context.scene_timestamp;
+    depths.under_x = under_x;
+    depths.under_y = under_y;
+    depths.width = context.last_viewport.width * under_x;
+    depths.height = context.last_viewport.height * under_y;
+    make_room(state, depths.buffer, static_cast<vk::DeviceSize>(depths.width) * depths.height * 4, vk::BufferUsageFlagBits::eTransferSrc);
+    has_pixel_depths = true;
+    return state.device.getBufferAddress({ .buffer = depths.buffer.buffer });
+}
+
+void VKSurfaceCache::fill_upscaled_table(VKContext &context, const FragmentProgram &program, const uint16_t first_entry) {
+    const auto pair = [](const uint32_t low, const uint32_t high) {
+        return low | (static_cast<uint64_t>(high) << 32);
+    };
+    const auto depth_at = [&](const Address address) -> DepthStencilSurfaceCacheInfo * {
+        const auto it = depth_address_lookup.find(address);
+        return it == depth_address_lookup.end() ? nullptr : it->second;
+    };
+
+    std::array<UpscaledCopy, shader::MAX_UPSCALED_BUFFERS> copies;
+    DepthStencilSurfaceCacheInfo *depth = nullptr;
+    uint32_t ratio_x = 0;
+    uint32_t ratio_y = 0;
+    bool any_copy = false;
+    const uint32_t buffers = state.res_multiplier > 1.0f ? program.dynamic_uniform_buffers : 0;
+    const uint32_t read_buffers = buffers & ~static_cast<uint32_t>(program.written_uniform_buffers);
+    // the buffers are rows of one picture and the first can start a few pixels before it
+    Address last_row = 0;
+    for (uint16_t block = 0; block < program.buffer_count; block++) {
+        if (read_buffers & (1u << block))
+            last_row = std::max(last_row, context.frag_buffer_addresses[block]);
+    }
+    const UpscaledCopy picture = upscaled_copy(context, last_row, false);
+    const Address picture_start = last_row - picture.offset;
+    for (uint16_t block = 0; block < program.buffer_count; block++) {
+        if (!(buffers & (1u << block)))
+            continue;
+        const Address address = context.frag_buffer_addresses[block];
+        const bool is_store = !(read_buffers & (1u << block));
+        if (!is_store && picture.address != 0 && address + picture.surface_stride >= picture_start) {
+            copies[block] = picture;
+            copies[block].offset = address - picture_start;
+        } else {
+            copies[block] = upscaled_copy(context, address, is_store);
+        }
+        if (copies[block].address == 0)
+            continue;
+        any_copy = true;
+        if (is_store) {
+            depth = depth_at(address);
+        } else {
+            ratio_x = std::max(ratio_x, copies[block].ratio_x);
+            ratio_y = std::max(ratio_y, copies[block].ratio_y);
+        }
+    }
+    if (!depth)
+        depth = depth_at(context.record.depth_stencil_surface.depth_data.address());
+
+    const uint32_t under_x = std::max((ratio_x + 0x8000) >> 16, 1u);
+    const uint32_t under_y = std::max((ratio_y + 0x8000) >> 16, 1u);
+    const uint64_t depths_address = (depth && under_x * under_y > 1) ? prepare_pixel_depths(context, *depth, under_x, under_y) : 0;
+
+    auto &ublock = context.curr_frag_ublock;
+    int entry = first_entry;
+    for (uint16_t block = 0; block < program.buffer_count; block++) {
+        const UpscaledCopy &copy = copies[block];
+        ublock.set_buffer_address(entry++, copy.address);
+        ublock.set_buffer_address(entry++, pair(copy.offset, copy.surface_stride));
+        ublock.set_buffer_address(entry++, pair(copy.stride, copy.texel_bytes | (static_cast<uint32_t>(copy.rows) << 16)));
+        ublock.set_buffer_address(entry++, pair(copy.ratio_x, copy.ratio_y));
+        ublock.set_buffer_address(entry++, pair(copy.ratio_x / under_x, copy.ratio_y / under_y));
+    }
+    ublock.set_buffer_address(entry++, any_copy);
+    ublock.set_buffer_address(entry++, depths_address);
+    ublock.set_buffer_address(entry++, pair(context.last_viewport.width * under_x * 4, under_x | (under_y << 16)));
+}
+
+void VKSurfaceCache::record_enlarged_layer(vk::CommandBuffer cmd_buffer, ColorSurfaceCacheInfo &layer, DepthStencilSurfaceCacheInfo &depth) {
+    if (!depth.depth_view) {
+        vk::ImageSubresourceRange range = vkutil::ds_subresource_range;
+        range.aspectMask = vk::ImageAspectFlagBits::eDepth;
+        const vk::ImageViewCreateInfo view_info{
+            .image = depth.texture.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = depth.texture.format,
+            .components = {},
+            .subresourceRange = range
+        };
+        depth.depth_view = state.device.createImageView(view_info);
+    }
+
+    const vk::DescriptorSet desc_set = enlarge_desc_sets[enlarge_desc_idx];
+    enlarge_desc_idx = (enlarge_desc_idx + 1) % static_cast<uint32_t>(enlarge_desc_sets.size());
+    const std::array<vk::DescriptorImageInfo, 3> images{
+        vk::DescriptorImageInfo{ enlarge_sampler, layer.enlarged_from, vk::ImageLayout::eGeneral },
+        vk::DescriptorImageInfo{ enlarge_sampler, depth.depth_view, vk::ImageLayout::eDepthStencilReadOnlyOptimal },
+        vk::DescriptorImageInfo{ nullptr, layer.enlarged->view, vk::ImageLayout::eGeneral }
+    };
+    std::array<vk::WriteDescriptorSet, 3> writes;
+    for (uint32_t i = 0; i < 3; i++) {
+        writes[i] = vk::WriteDescriptorSet{
+            .dstSet = desc_set,
+            .dstBinding = i,
+            .descriptorType = i == 2 ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eCombinedImageSampler
+        };
+        writes[i].setImageInfo(images[i]);
+    }
+    state.device.updateDescriptorSets(writes, {});
+
+    const vk::MemoryBarrier drawn{
+        .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eDepthStencilAttachmentWrite | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eShaderRead
+    };
+    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eLateFragmentTests | vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eComputeShader, {}, drawn, {}, {});
+    layer.enlarged->transition_to_discard(cmd_buffer, vkutil::ImageLayout::StorageImage);
+
+    const PixelDepths &depths = *depth.pixel_depths;
+    const EnlargePushConstants constants{
+        .depths_address = state.device.getBufferAddress({ .buffer = depths.buffer.buffer }),
+        .width = depths.width,
+        .height = depths.height,
+        .under_x = depths.under_x,
+        .under_y = depths.under_y
+    };
+    cmd_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, enlarge_pipeline);
+    cmd_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, enlarge_pipeline_layout, 0, desc_set, {});
+    cmd_buffer.pushConstants(enlarge_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(constants), &constants);
+    cmd_buffer.dispatch((depths.width + 7) / 8, (depths.height + 7) / 8, 1);
+    layer.enlarged->transition_to(cmd_buffer, vkutil::ImageLayout::SampledImage);
+}
+
+// A draw as large as the picture reads the layer and its depth buffer with one value per pixel
+void VKSurfaceCache::enlarge_layer(VKContext &context, const Address address, TextureLookupResult &result) {
+    if (!has_pixel_depths)
+        return;
+    const auto color_at = [&](const Address color) -> ColorSurfaceCacheInfo * {
+        const auto it = color_address_lookup.find(color);
+        return it == color_address_lookup.end() ? nullptr : it->second;
+    };
+    const auto depth_at = [&](const Address depth) -> DepthStencilSurfaceCacheInfo * {
+        const auto it = depth_address_lookup.find(depth);
+        return it == depth_address_lookup.end() ? nullptr : it->second;
+    };
+
+    DepthStencilSurfaceCacheInfo *depth = depth_at(address);
+    const bool reads_depth = depth && depth->pixel_depths;
+    ColorSurfaceCacheInfo *const layer = color_at(reads_depth ? depth->pixel_depths->layer : address);
+    depth = layer ? depth_at(layer->layer_depth) : nullptr;
+    if (!depth || !depth->pixel_depths || (reads_depth && layer->layer_depth != address))
+        return;
+
+    PixelDepths &depths = *depth->pixel_depths;
+    if (std::abs(context.viewport.width) < depths.width || std::abs(context.viewport.height) < depths.height)
+        return;
+    const bool is_whole_view = reads_depth ? result.view == depth->depth_view : (result.view == layer->texture.view || result.view == layer->alternate_view);
+    const bool is_current = layer->layer_scene == layer->last_scene_rendered && depths.scene < layer->layer_scene && depth->last_attach_scene <= depths.scene;
+    const bool is_same_area = layer->texture.width * depths.under_x == depths.width && layer->texture.height * depths.under_y == depths.height
+        && depth->texture.width >= layer->texture.width && depth->texture.height >= layer->texture.height;
+    if (!is_whole_view || !is_current || !is_same_area || !ensure_enlarge_pipeline())
+        return;
+
+    const auto fit_image = [&](vkutil::Image &image, const vk::Format format, const vk::ImageUsageFlagBits filled_by) {
+        if (image.image && image.width == depths.width && image.height == depths.height)
+            return;
+        if (image.image)
+            state.frame().destroy_queue.add_image(image);
+        image = vkutil::Image(depths.width, depths.height, format);
+        image.init_image(vk::ImageUsageFlagBits::eSampled | filled_by);
+    };
+
+    if (reads_depth) {
+        fit_image(depths.image, vk::Format::eR32Sfloat, vk::ImageUsageFlagBits::eTransferDst);
+        if (depths.image_scene != depths.scene) {
+            depths.image_scene = depths.scene;
+            const vk::MemoryBarrier derived{
+                .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead
+            };
+            context.prerender_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eTransfer, {}, derived, {}, {});
+            depths.image.transition_to_discard(context.prerender_cmd, vkutil::ImageLayout::TransferDst);
+            const vk::BufferImageCopy region{
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource = vkutil::color_subresource_layer,
+                .imageOffset = { 0, 0, 0 },
+                .imageExtent = { depths.width, depths.height, 1 }
+            };
+            context.prerender_cmd.copyBufferToImage(depths.buffer.buffer, depths.image.image, vk::ImageLayout::eTransferDstOptimal, region);
+            depths.image.transition_to(context.prerender_cmd, vkutil::ImageLayout::SampledImage);
+        }
+        result = TextureLookupResult{ depths.image.view, vkutil::ImageLayout::SampledImage, depths.image.format };
+        return;
+    }
+
+    const bool is_made = layer->enlarged && layer->enlarged_scene == layer->last_scene_rendered;
+    if (is_made && layer->enlarged_from != result.view)
+        return;
+    if (!is_made) {
+        if (!layer->enlarged)
+            layer->enlarged = std::make_unique<vkutil::Image>();
+        fit_image(*layer->enlarged, vk::Format::eR16G16B16A16Sfloat, vk::ImageUsageFlagBits::eStorage);
+        layer->enlarged_from = result.view;
+        layer->enlarged_scene = layer->last_scene_rendered;
+        record_enlarged_layer(context.prerender_cmd, *layer, *depth);
+    }
+    result = TextureLookupResult{ layer->enlarged->view, vkutil::ImageLayout::SampledImage, layer->enlarged->format };
+}
+
+void VKSurfaceCache::load_shader_written_depth(const SceGxmDepthStencilSurface &loaded) {
+    const auto is_loaded_surface = [&](const DepthStencilSurfaceCacheInfo &info) {
+        return info.surface.get_format() == loaded.get_format() && info.surface.get_type() == loaded.get_type() && info.stride_samples == loaded.get_stride()
+            && info.texture.width >= target->width && info.texture.height >= target->height;
+    };
+    for (auto it = shader_written_memory.begin(); it != shader_written_memory.end();) {
+        const Address address = it->first;
+        const auto depth = depth_address_lookup.find(address);
+        DepthStencilSurfaceCacheInfo *info = depth != depth_address_lookup.end() ? depth->second : nullptr;
+        // the scene can load a depth buffer that no scene ever drew to
+        if (loaded.force_load && loaded.depth_data.address() == address && (!info || !is_loaded_surface(*info))) {
+            // forces a new image
+            if (info)
+                info->stride_samples = 0;
+            SceGxmDepthStencilSurface surface = loaded;
+            retrieve_depth_stencil_for_framebuffer(&surface, target->width, target->height);
+            info = depth_address_lookup.at(address);
+        }
+        if (info == nullptr || !info->texture.image || info->memory_width <= 0 || info->memory_height <= 0) {
+            ++it;
+            continue;
+        }
+        const uint64_t plane_bytes = static_cast<uint64_t>(info->stride_samples) * info->memory_height * 4;
+        if (!is_linear_s8d24(*info) || clamp_to_mapping(state, address, plane_bytes) != plane_bytes || !ensure_stencil_upload_pipeline()) {
+            LOG_WARN_ONCE("Programs store to the memory of depth buffer 0x{:08X} (format 0x{:X}, {}), which is not taken in", address,
+                static_cast<uint32_t>(info->surface.get_format()), info->tiling == SurfaceTiling::Linear ? "linear" : "tiled");
+            ++it;
+            continue;
+        }
+        const bool upscaled = std::exchange(info->upscaled_store_written, false);
+        const uint64_t device_address = upscaled ? state.device.getBufferAddress({ .buffer = info->upscaled_store.buffer }) : state.get_matching_device_address(address);
+        upload_guest_samples(*info, vk::ImageAspectFlagBits::eDepth, device_address, 4, upscaled);
+        upload_guest_samples(*info, vk::ImageAspectFlagBits::eStencil, device_address + 3, 4, upscaled);
+        info->depth_content_stored = true;
+        info->stored_copy_current = false;
+        it = shader_written_memory.erase(it);
+    }
+}
+
+// The GPU loads a force-loaded stencil from memory (also one that only the CPU filled)
+void VKSurfaceCache::load_stencil_from_memory(const SceGxmDepthStencilSurface &depth_stencil, const vkutil::Image *ds_image, MemState &mem) {
+    if (!depth_stencil.stencil_data)
         return;
 
     DepthStencilSurfaceCacheInfo *info = nullptr;
@@ -4012,11 +4462,20 @@ void VKSurfaceCache::load_shader_written_stencil(const SceGxmDepthStencilSurface
             ++it;
         }
     }
-    if (!stored_to)
-        return;
 
     const SceGxmDepthStencilFormat format = depth_stencil.get_format();
     const bool own_plane = format == SCE_GXM_DEPTH_STENCIL_FORMAT_S8 || format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8 || format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8;
+    if (stored_to) {
+        gpu_written_stencils.insert(plane);
+    } else {
+        const uint32_t readable = clamp_to_mapping(state, plane, plane_end - plane);
+        const uint8_t *bytes = Ptr<const uint8_t>(plane).get(mem);
+        // memory that holds one value everywhere was not filled for a stencil test
+        if (!own_plane || info->tiling != SurfaceTiling::Linear || ds_image != &info->texture || gpu_written_stencils.contains(plane)
+            || readable < 2 || std::memcmp(bytes, bytes + 1, readable - 1) == 0)
+            return;
+    }
+
     static constexpr const char *refusals[] = { "its stencil shares words with the depth", "the surface is tiled", "the scene draws into another image (a resampled copy, or the store surface of a scene that loads from this one)", "the plane is not in mapped memory", "the upload shader is unavailable" };
     int refusal = -1;
     uint64_t device_address = 0;
@@ -4039,47 +4498,9 @@ void VKSurfaceCache::load_shader_written_stencil(const SceGxmDepthStencilSurface
         return;
     }
 
-    const uint32_t src_width = std::min(static_cast<uint32_t>(info->memory_width), info->stride_samples);
-    const uint32_t src_height = static_cast<uint32_t>(info->memory_height);
-    const uint32_t dst_width = std::min(info->texture.width, static_cast<uint32_t>(std::lround(info->memory_width * state.res_multiplier / info->samples_per_texel_x)));
-    const uint32_t dst_height = std::min(info->texture.height, static_cast<uint32_t>(std::lround(info->memory_height * state.res_multiplier / info->samples_per_texel_y)));
-    const vk::DeviceSize staged_bytes = align(static_cast<vk::DeviceSize>(dst_width) * dst_height, 4);
-    if (dst_width == 0 || dst_height == 0 || !ensure_stencil_upload_scratch(staged_bytes))
-        return;
-
     if (state.mapping_method == MappingMethod::DoubleBuffer)
         state.buffer_trapping.access_buffer(plane, clamp_to_mapping(state, plane, plane_end - plane), mem, true, true);
-
-    vk::CommandBuffer cmd_buffer = reinterpret_cast<VKContext *>(state.context)->prerender_cmd;
-    // the stores of the scenes before this one, and the previous upload's copy out of the staging buffer
-    const vk::MemoryBarrier before{
-        .srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferRead,
-        .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite
-    };
-    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
-        vk::PipelineStageFlagBits::eComputeShader, {}, before, {}, {});
-    cmd_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, stencil_upload_pipeline);
-    cmd_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, stencil_upload_pipeline_layout, 0, stencil_upload_desc_set, {});
-    const std::array<uint32_t, 8> params{ static_cast<uint32_t>(device_address & ~uint64_t(3)), static_cast<uint32_t>(device_address >> 32),
-        static_cast<uint32_t>(device_address & 3), info->stride_samples, src_width, src_height, dst_width, dst_height };
-    cmd_buffer.pushConstants(stencil_upload_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params), params.data());
-    cmd_buffer.dispatch(static_cast<uint32_t>((staged_bytes / 4 + 63) / 64), 1, 1);
-    const vk::MemoryBarrier staged{
-        .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
-        .dstAccessMask = vk::AccessFlagBits::eTransferRead
-    };
-    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, {}, staged, {}, {});
-    info->texture.transition_to(cmd_buffer, vkutil::ImageLayout::TransferDst, vkutil::ds_subresource_range);
-    const vk::BufferImageCopy region{
-        .bufferOffset = 0,
-        .bufferRowLength = dst_width,
-        .bufferImageHeight = dst_height,
-        .imageSubresource = { vk::ImageAspectFlagBits::eStencil, 0, 0, 1 },
-        .imageOffset = { 0, 0, 0 },
-        .imageExtent = { dst_width, dst_height, 1 }
-    };
-    cmd_buffer.copyBufferToImage(stencil_upload_scratch.buffer, info->texture.image, vk::ImageLayout::eTransferDstOptimal, region);
-    info->texture.transition_to(cmd_buffer, vkutil::ImageLayout::DepthStencilReadOnly, vkutil::ds_subresource_range);
+    upload_guest_samples(*info, vk::ImageAspectFlagBits::eStencil, device_address, 1);
 }
 
 void VKSurfaceCache::load_depth_stencil_from_surface(const SceGxmDepthStencilSurface &load_surface, vkutil::Image *store_image) {
@@ -4121,6 +4542,12 @@ void VKSurfaceCache::load_depth_stencil_from_surface(const SceGxmDepthStencilSur
     cmd_buffer.copyImage(source.image, vk::ImageLayout::eTransferSrcOptimal, store_image->image, vk::ImageLayout::eTransferDstOptimal, regions);
     source.transition_to(cmd_buffer, vkutil::ImageLayout::DepthStencilReadOnly, vkutil::ds_subresource_range);
     store_image->transition_to(cmd_buffer, vkutil::ImageLayout::DepthStencilReadOnly, vkutil::ds_subresource_range);
+
+    if (load_info->pixel_depths && last_written_surface) {
+        last_written_surface->layer_depth = load_surface.depth_data.address();
+        last_written_surface->layer_scene = last_written_surface->last_scene_rendered;
+        load_info->pixel_depths->layer = last_written_surface->data.address();
+    }
 }
 
 void VKSurfaceCache::note_depth_read_miss() {
@@ -4242,7 +4669,7 @@ bool VKSurfaceCache::ensure_stencil_upload_pipeline() {
         const vk::PushConstantRange push_range{
             .stageFlags = vk::ShaderStageFlagBits::eCompute,
             .offset = 0,
-            .size = 8 * sizeof(uint32_t)
+            .size = 10 * sizeof(uint32_t)
         };
         vk::PipelineLayoutCreateInfo pl_info{};
         pl_info.setSetLayouts(stencil_upload_desc_layout);
@@ -4262,6 +4689,77 @@ bool VKSurfaceCache::ensure_stencil_upload_pipeline() {
         stencil_upload_unavailable = true;
         return false;
     }
+    return true;
+}
+
+bool VKSurfaceCache::ensure_enlarge_pipeline() {
+    if (enlarge_pipeline)
+        return true;
+    if (enlarge_unavailable)
+        return false;
+
+    enlarge_unavailable = true;
+    if (!(state.physical_device_queue_families[state.general_family_index].queueFlags & vk::QueueFlagBits::eCompute))
+        return false;
+    const fs::path shader_path = state.static_assets / "shaders-builtin/vulkan" / "enlarge_layer.comp.spv";
+    enlarge_shader = vkutil::load_shader(state.device, shader_path);
+    if (!enlarge_shader) {
+        LOG_ERROR("Could not load {}", shader_path);
+        return false;
+    }
+
+    try {
+        enlarge_sampler = state.device.createSampler(vk::SamplerCreateInfo{});
+        std::array<vk::DescriptorSetLayoutBinding, 3> bindings;
+        for (uint32_t i = 0; i < 3; i++) {
+            bindings[i] = vk::DescriptorSetLayoutBinding{
+                .binding = i,
+                .descriptorType = i == 2 ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eCombinedImageSampler,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute
+            };
+        }
+        vk::DescriptorSetLayoutCreateInfo layout_info{};
+        layout_info.setBindings(bindings);
+        enlarge_desc_layout = state.device.createDescriptorSetLayout(layout_info);
+
+        const vk::PushConstantRange push_range{
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .offset = 0,
+            .size = sizeof(EnlargePushConstants)
+        };
+        vk::PipelineLayoutCreateInfo pl_info{};
+        pl_info.setSetLayouts(enlarge_desc_layout);
+        pl_info.setPushConstantRanges(push_range);
+        enlarge_pipeline_layout = state.device.createPipelineLayout(pl_info);
+
+        constexpr uint32_t NB_SETS = 32;
+        const std::array<vk::DescriptorPoolSize, 2> pool_sizes{
+            vk::DescriptorPoolSize{ vk::DescriptorType::eCombinedImageSampler, 2 * NB_SETS },
+            vk::DescriptorPoolSize{ vk::DescriptorType::eStorageImage, NB_SETS }
+        };
+        vk::DescriptorPoolCreateInfo pool_info{ .maxSets = NB_SETS };
+        pool_info.setPoolSizes(pool_sizes);
+        enlarge_desc_pool = state.device.createDescriptorPool(pool_info);
+        const std::vector<vk::DescriptorSetLayout> layouts(NB_SETS, enlarge_desc_layout);
+        vk::DescriptorSetAllocateInfo alloc_info{ .descriptorPool = enlarge_desc_pool };
+        alloc_info.setSetLayouts(layouts);
+        enlarge_desc_sets = state.device.allocateDescriptorSets(alloc_info);
+        enlarge_desc_idx = 0;
+
+        const vk::ComputePipelineCreateInfo pipeline_info{
+            .stage = vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eCompute,
+                .module = enlarge_shader,
+                .pName = "main" },
+            .layout = enlarge_pipeline_layout
+        };
+        enlarge_pipeline = state.device.createComputePipeline(nullptr, pipeline_info).value;
+    } catch (const vk::SystemError &error) {
+        LOG_ERROR("Could not create the pipeline that enlarges a layer ({})", error.what());
+        return false;
+    }
+    enlarge_unavailable = false;
     return true;
 }
 

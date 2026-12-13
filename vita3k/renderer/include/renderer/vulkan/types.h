@@ -340,6 +340,7 @@ struct VKContext : public renderer::Context {
 
     shader::RenderVertUniformBlockExtended curr_vert_ublock;
     shader::RenderFragUniformBlockExtended curr_frag_ublock;
+    std::array<Address, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> frag_buffer_addresses{};
 
     // scratch memory to contain the constructed render info uniform before copying it
     uint8_t shader_info_temp[std::max(shader::RenderVertUniformBlockExtended::get_max_size(), shader::RenderFragUniformBlockExtended::get_max_size())];
@@ -471,6 +472,11 @@ struct VKContext : public renderer::Context {
     int32_t draw_rect_y0 = INT32_MAX;
     int32_t draw_rect_x1 = 0;
     int32_t draw_rect_y1 = 0;
+    // viewport of the last draw (scaled), empty if it does not start at the origin
+    vk::Extent2D last_viewport;
+    // the one most draws of the scene use
+    vk::Extent2D main_viewport;
+    int32_t main_viewport_lead = 0;
 
     // image lines an upscaled viewport starting inside the first native pixel leaves unrasterized
     uint32_t half_pixel_fill_cols = 0;

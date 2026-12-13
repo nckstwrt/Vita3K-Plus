@@ -22,6 +22,7 @@
 #include <gxm/types.h>
 #include <shader/decoder_detail.h>
 #include <shader/matcher.h>
+#include <shader/uniform_block.h>
 #include <shader/usse_disasm.h>
 #include <shader/usse_translator.h>
 #include <shader/usse_translator_types.h>
@@ -1124,6 +1125,80 @@ static spv::Id test_depth_mirror(spv::Builder &b, const SpirvShaderParameters &p
     return passed;
 }
 
+// Runs the program once per picture pixel, once for the target pixel (whose depth stays) and then on guest memory
+static void run_for_upscaled_depth(spv::Builder &b, const SpirvShaderParameters &parameters, utils::SpirvUtilFunctions &utils, spv::Function *program, const spv::Id frag_depth) {
+    const spv::Id f32 = b.makeFloatType(32);
+    const spv::Id u32 = b.makeUintType(32);
+    const spv::Id uvec2 = b.makeVectorType(u32, 2);
+    const spv::Id bool_type = b.makeBoolType();
+    const auto program_entry = [&](const int field, const int half) {
+        return b.createCompositeExtract(utils::upscaled_program_entry(b, parameters, field), u32, half);
+    };
+    const spv::Id any_copy = b.createBinOp(spv::OpINotEqual, bool_type, program_entry(0, 0), b.makeUintConstant(0));
+    const spv::Id depth = frag_depth ? b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, f32, "upscaled_depth") : spv::NoResult;
+
+    spv::Builder::If with_copies(any_copy, spv::SelectionControlMaskNone, b);
+    std::vector<std::pair<spv::Id, spv::Id>> registers;
+    for (const SpirvVarRegBank bank : { parameters.ins, parameters.uniforms, parameters.temps, parameters.internals, parameters.outs, parameters.indexes, parameters.predicates })
+        registers.emplace_back(bank, b.createLoad(bank, spv::NoPrecision));
+    const auto run = [&](const utils::UpscaledRun reads) {
+        b.createStore(b.makeUintConstant(reads), utils.upscaled_run);
+        b.createFunctionCall(program, {});
+        for (const auto &[bank, value] : registers)
+            b.createStore(value, bank);
+    };
+
+    const spv::Id one = b.makeUintConstant(1);
+    const spv::Id under = program_entry(2, 1);
+    const spv::Id under_x = b.createBinOp(spv::OpBitwiseAnd, u32, under, b.makeUintConstant(0xFFFF));
+    const spv::Id under_y = b.createBinOp(spv::OpShiftRightLogical, u32, under, b.makeUintConstant(16));
+    const spv::Id frag_coord = b.createLoad(parameters.frag_coord_id, spv::NoPrecision);
+    const auto first_pixel = [&](const int axis, const spv::Id pixels) {
+        return b.createBinOp(spv::OpIMul, u32, b.createUnaryOp(spv::OpConvertFToU, u32, b.createCompositeExtract(frag_coord, f32, axis)), pixels);
+    };
+    const spv::Id first_x = first_pixel(0, under_x);
+    const spv::Id first_y = first_pixel(1, under_y);
+    const spv::Id end_x = b.createBinOp(spv::OpIAdd, u32, first_x, under_x);
+    const spv::Id is_wanted = b.createBinOp(spv::OpINotEqual, bool_type, b.createBinOp(spv::OpBitwiseOr, u32, program_entry(1, 0), program_entry(1, 1)), b.makeUintConstant(0));
+    const spv::Id end_y = b.createTriOp(spv::OpSelect, u32, is_wanted, b.createBinOp(spv::OpIAdd, u32, first_y, under_y), first_y);
+    b.createStore(b.createCompositeConstruct(uvec2, { first_x, first_y }), utils.surface_pixel);
+
+    spv::Builder::LoopBlocks pixels = b.makeNewLoop();
+    b.createBranch(true, &pixels.head);
+    b.setBuildPoint(&pixels.head);
+    const spv::Id pixel = b.createLoad(utils.surface_pixel, spv::NoPrecision);
+    const spv::Id x = b.createCompositeExtract(pixel, u32, 0);
+    const spv::Id y = b.createCompositeExtract(pixel, u32, 1);
+    const spv::Id is_under = b.createBinOp(spv::OpULessThan, bool_type, y, end_y);
+    b.createLoopMerge(&pixels.merge, &pixels.continue_target, 0, {});
+    b.createConditionalBranch(is_under, &pixels.body, &pixels.merge);
+    b.setBuildPoint(&pixels.body);
+    run(utils::UPSCALED_RUN_PIXEL);
+    if (depth)
+        utils::store_pixel_depth(b, parameters, utils, b.createLoad(frag_depth, spv::NoPrecision));
+    b.createBranch(true, &pixels.continue_target);
+    b.setBuildPoint(&pixels.continue_target);
+    const spv::Id next_x = b.createBinOp(spv::OpIAdd, u32, x, one);
+    const spv::Id row_done = b.createBinOp(spv::OpIEqual, bool_type, next_x, end_x);
+    b.createStore(b.createCompositeConstruct(uvec2, { b.createTriOp(spv::OpSelect, u32, row_done, first_x, next_x), b.createTriOp(spv::OpSelect, u32, row_done, b.createBinOp(spv::OpIAdd, u32, y, one), y) }), utils.surface_pixel);
+    b.createBranch(true, &pixels.head);
+    b.setBuildPoint(&pixels.merge);
+    b.closeLoop();
+
+    run(utils::UPSCALED_RUN_AREA);
+    if (depth)
+        b.createStore(b.createLoad(frag_depth, spv::NoPrecision), depth);
+    b.createStore(b.makeUintConstant(utils::UPSCALED_RUN_GUEST_MEMORY), utils.upscaled_run);
+    with_copies.makeEndIf();
+
+    b.createFunctionCall(program, {});
+    if (depth) {
+        spv::Builder::If keep_depth(any_copy, spv::SelectionControlMaskNone, b);
+        b.createStore(b.createLoad(depth, spv::NoPrecision), frag_depth);
+        keep_depth.makeEndIf();
+    }
+}
+
 void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, const FeatureState &features, const SpirvShaderParameters &parameters, utils::SpirvUtilFunctions &utils,
     spv::Function *begin_hook_func, spv::Function *end_hook_func, const NonDependentTextureQueryCallInfos &queries, const spv::Id render_info_id, spv::Function *spv_func_main, std::vector<spv::Id> &interfaces) {
     const uint64_t *primary_program = program.primary_program_start();
@@ -1168,8 +1243,19 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
                 recomp.visitor.set_secondary_program(false);
             }
 
+            const bool upscaled_depth = parameters.upscaled_table != 0 && static_cast<ShaderPhase>(phase) == ShaderPhase::Pixel;
+            if (upscaled_depth) {
+                const spv::Id u32 = b.makeUintType(32);
+                utils.upscaled_run = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, u32, "upscaled_run", b.makeUintConstant(utils::UPSCALED_RUN_GUEST_MEMORY));
+                utils.surface_pixel = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, b.makeVectorType(u32, 2), "surface_pixel");
+            }
+
             recomp.reset(cur_phase_code.first, cur_phase_code.second);
-            b.createFunctionCall(recomp.compile_program_function(), {});
+            spv::Function *phase_function = recomp.compile_program_function();
+            if (upscaled_depth)
+                run_for_upscaled_depth(b, parameters, utils, phase_function, recomp.visitor.frag_depth_id);
+            else
+                b.createFunctionCall(phase_function, {});
         }
     }
 

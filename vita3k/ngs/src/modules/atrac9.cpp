@@ -15,6 +15,7 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <mem/functions.h>
 #include <ngs/modules/atrac9.h>
 #include <util/log.h>
 
@@ -23,6 +24,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -46,6 +48,31 @@ static int32_t first_buffer_with_data(const SceNgsAT9Params *params, int32_t ind
         index = valid_buffer_index(buffer.next_buffer_index);
     }
     return -1;
+}
+
+static bool read_config(const SceNgsAT9Params *params, Atrac9LogicalState *logical) {
+    const uint32_t config = params->config_data;
+    if (config != logical->decoder_config && Atrac9DecoderState::is_valid_config(config)) {
+        logical->decoder_config = config;
+        std::memset(&logical->saved_state, 0, sizeof(logical->saved_state));
+        logical->superframe_staging.clear();
+    }
+    return logical->decoder_config != 0;
+}
+
+static std::string hex_words(const uint32_t *words, const size_t count) {
+    std::string text;
+    for (size_t i = 0; i < count; i++)
+        text += fmt::format(" {:08X}", words[i]);
+    return text;
+}
+
+static void log_header_error(const MemState &mem, const Voice *voice, const SceNgsAT9Params *params, const int32_t buffer, const uint32_t errors) {
+    uint32_t input[4] = {};
+    const bool readable = debug_safe_copy_guest(mem, params->buffer_params[buffer].buffer.address(), input, sizeof(input));
+    LOG_WARN("NGS ATRAC9 header error #{}: config data {:#010x} is not valid, voice {} stays silent (key-on {}, params:{}, buffer {}:{})", errors,
+        static_cast<uint32_t>(params->config_data), fmt::ptr(voice), voice->play_count, hex_words(reinterpret_cast<const uint32_t *>(params), sizeof(*params) / sizeof(uint32_t)),
+        buffer, readable ? hex_words(input, 4) : " not readable");
 }
 
 std::unique_ptr<ModuleLogicalState> Atrac9Module::create_logical_state() const {
@@ -72,6 +99,8 @@ void Atrac9Module::on_state_change(const MemState &mem, ModuleData &data, const 
         logical->lead_in_pending = true;
         logical->samples_played = 0;
         logical->reached_data = false;
+        logical->decoder_config = 0;
+        logical->header_errors = 0;
         {
             static std::atomic<uint64_t> keyons{ 0 };
             const uint64_t n = keyons.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -90,17 +119,9 @@ void Atrac9Module::on_state_change(const MemState &mem, ModuleData &data, const 
 bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, const SceNgsAT9Params *params, SceNgsAT9States *state, Atrac9LogicalState *logical, Atrac9RuntimeState *runtime, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
     const SceNgsAT9BufferParams &bufparam = params->buffer_params[state->current_buffer];
 
-    const bool config_changed = (params->config_data != logical->decoder_config);
-
     // re-create the decoder if necessary
-    if (!runtime->decoder || config_changed) {
-        runtime->decoder = std::make_unique<Atrac9DecoderState>(params->config_data);
-        if (config_changed) {
-            logical->decoder_config = params->config_data;
-            std::memset(&logical->saved_state, 0, sizeof(logical->saved_state));
-            logical->superframe_staging.clear();
-        }
-    }
+    if (!runtime->decoder || runtime->decoder->config_data != logical->decoder_config)
+        runtime->decoder = std::make_unique<Atrac9DecoderState>(logical->decoder_config);
 
     // re-apply the logical decoder state before we resume decoding
     runtime->decoder->load_state(&logical->saved_state);
@@ -134,7 +155,7 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
                 LOG_DEBUG("[AT9DIAG] voice={} loop wrap with {} staged bytes - dropping the partial superframe and resetting the decoder", fmt::ptr(data.parent), logical->superframe_staging.size());
                 logical->superframe_staging.clear();
                 std::memset(&logical->saved_state, 0, sizeof(logical->saved_state));
-                runtime->decoder = std::make_unique<Atrac9DecoderState>(params->config_data);
+                runtime->decoder = std::make_unique<Atrac9DecoderState>(logical->decoder_config);
             }
             data.invoke_callback(kern, mem, thread_id, SCE_NGS_AT9_LOOPED_BUFFER, logical->current_loop_count,
                 params->buffer_params[state->current_buffer].buffer.address());
@@ -320,7 +341,7 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
             LOG_DEBUG("[AT9DIAG] voice={} DECODER RECREATE at silent streak {} (in_head=0x{:016X})", fmt::ptr(data.parent), logical->diag_silent_streak, diag_in_head);
             std::memset(&logical->saved_state, 0, sizeof(logical->saved_state));
             logical->superframe_staging.clear();
-            runtime->decoder = std::make_unique<Atrac9DecoderState>(params->config_data);
+            runtime->decoder = std::make_unique<Atrac9DecoderState>(logical->decoder_config);
         }
         if (logical->diag_silent_streak == 8 && !logical->diag_reported_onset) {
             logical->diag_reported_onset = true;
@@ -432,6 +453,16 @@ bool Atrac9Module::process(KernelState &kern, const MemState &mem, const SceUID 
             scheduler_lock.lock();
             voice_lock.lock();
             is_finished = true;
+            break;
+        }
+        if (!read_config(params, logical)) {
+            if (std::has_single_bit(++logical->header_errors))
+                log_header_error(mem, data.parent, params, playable, logical->header_errors);
+            voice_lock.unlock();
+            scheduler_lock.unlock();
+            data.invoke_callback(kern, mem, thread_id, SCE_NGS_AT9_HEADER_ERROR, 0, 0);
+            scheduler_lock.lock();
+            voice_lock.lock();
             break;
         }
         logical->reached_data = true;

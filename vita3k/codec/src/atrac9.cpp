@@ -135,6 +135,11 @@ bool Atrac9DecoderState::receive(uint8_t *data, DecoderSize *size) {
     return true;
 }
 
+bool Atrac9DecoderState::is_valid_config(uint32_t config_data) {
+    const uint32_t channel_config = (config_data >> 9) & 0b111;
+    return (config_data & 0x1FF) == 0xFE && channel_config < 6;
+}
+
 Atrac9DecoderState::Atrac9DecoderState(uint32_t config_data)
     : config_data(config_data) {
     decoder_handle = Atrac9GetHandle();

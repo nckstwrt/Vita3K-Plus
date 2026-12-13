@@ -721,12 +721,114 @@ static spv::Id holds_guest_pixel_centre(spv::Builder &b, const SpirvShaderParame
     return b.createBinOp(spv::OpLogicalAnd, bool_type, centred(0), centred(1));
 }
 
+spv::Id load_buffer_table(spv::Builder &b, const SpirvShaderParameters &params, const spv::Id entry) {
+    return b.createLoad(create_access_chain(b, spv::StorageClassUniform, params.render_info_id, { b.makeIntConstant(params.buffer_addresses_id), entry }), spv::NoPrecision);
+}
+
+static spv::Id upscaled_entry(spv::Builder &b, const SpirvShaderParameters &params, const spv::Id buffer_idx, const int field) {
+    const spv::Id i32 = b.makeIntType(32);
+    const spv::Id first = b.createBinOp(spv::OpIMul, i32, buffer_idx, b.makeIntConstant(UPSCALED_BUFFER_ENTRIES));
+    return load_buffer_table(b, params, b.createBinOp(spv::OpIAdd, i32, first, b.makeIntConstant(params.upscaled_table + field)));
+}
+
+spv::Id upscaled_program_entry(spv::Builder &b, const SpirvShaderParameters &params, const int field) {
+    return load_buffer_table(b, params, b.makeIntConstant(params.upscaled_table + UPSCALED_BUFFER_ENTRIES * params.buffer_count + field));
+}
+
+// The pixel the program wants moved by the target pixel's distance from its guest pixel
+static spv::Function *make_upscaled_address_func(spv::Builder &b, const SpirvShaderParameters &params, const SpirvUtilFunctions &utils) {
+    const spv::Id i32 = b.makeIntType(32);
+    const spv::Id u32 = b.makeUintType(32);
+    const spv::Id f32 = b.makeFloatType(32);
+    const spv::Id uvec2 = b.makeVectorType(u32, 2);
+    const spv::Id vec2 = b.makeVectorType(f32, 2);
+
+    spv::Block *func_block;
+    spv::Block *last_build_point = b.getBuildPoint();
+    spv::Function *func = b.makeFunctionEntry(spv::NoPrecision, uvec2, "upscaled_address", spv::LinkageTypeMax, { i32, i32 }, {}, &func_block);
+    b.setupFunctionDebugInfo(func, "upscaled_address", { i32, i32 }, { "buffer", "offset" });
+
+    const spv::Id copy = upscaled_entry(b, params, func->getParamId(0), 0);
+    const spv::Id surface = upscaled_entry(b, params, func->getParamId(0), 1);
+    const spv::Id layout = upscaled_entry(b, params, func->getParamId(0), 2);
+    const spv::Id ratio = upscaled_entry(b, params, func->getParamId(0), 3);
+    const spv::Id surface_stride = b.createCompositeExtract(surface, u32, 1);
+
+    spv::Id res_multiplier = create_access_chain(b, spv::StorageClassUniform, params.render_info_id, { b.makeIntConstant(FRAG_UNIFORM_res_multiplier) });
+    res_multiplier = b.createLoad(res_multiplier, spv::NoPrecision);
+    const spv::Id frag_coord = b.createLoad(params.frag_coord_id, spv::NoPrecision);
+    const spv::Id position = b.createOp(spv::OpVectorShuffle, vec2, { { true, frag_coord }, { true, frag_coord }, { false, 0 }, { false, 1 } });
+    const spv::Id scaled = b.createBinOp(spv::OpFDiv, vec2, position, b.createCompositeConstruct(vec2, { res_multiplier, res_multiplier }));
+    const spv::Id guest_pixel = b.createUnaryOp(spv::OpConvertFToU, uvec2, b.createBuiltinCall(vec2, utils.std_builtins, GLSLstd450Floor, { scaled }));
+    spv::Id moved = b.createBinOp(spv::OpISub, uvec2, b.createUnaryOp(spv::OpConvertFToU, uvec2, position), guest_pixel);
+    moved = b.createBinOp(spv::OpShiftRightLogical, uvec2, b.createBinOp(spv::OpIMul, uvec2, moved, ratio), make_uniform_vector_from_type(b, uvec2, 16u));
+
+    const spv::Id at = b.createBinOp(spv::OpIAdd, u32, b.createCompositeExtract(surface, u32, 0), b.createUnaryOp(spv::OpBitcast, u32, func->getParamId(1)));
+    const spv::Id rows_and_texel = b.createCompositeExtract(layout, u32, 1);
+    const spv::Id last_row = b.createBinOp(spv::OpISub, u32, b.createBinOp(spv::OpShiftRightLogical, u32, rows_and_texel, b.makeUintConstant(16)), b.makeUintConstant(1));
+    spv::Id row = b.createBinOp(spv::OpIAdd, u32, b.createBinOp(spv::OpUDiv, u32, at, surface_stride), b.createCompositeExtract(moved, u32, 1));
+    row = b.createBuiltinCall(u32, utils.std_builtins, GLSLstd450UMin, { row, last_row });
+    const spv::Id moved_bytes = b.createBinOp(spv::OpIMul, u32, b.createCompositeExtract(moved, u32, 0), b.createBinOp(spv::OpBitwiseAnd, u32, rows_and_texel, b.makeUintConstant(0xFFFF)));
+    const spv::Id column = b.createBinOp(spv::OpIAdd, u32, b.createBinOp(spv::OpUMod, u32, at, surface_stride), moved_bytes);
+    const spv::Id offset = b.createBinOp(spv::OpIAdd, u32, b.createBinOp(spv::OpIMul, u32, row, b.createCompositeExtract(layout, u32, 0)), column);
+    b.makeReturn(false, add_uvec2_uint(b, copy, offset));
+
+    b.setBuildPoint(last_build_point);
+    return func;
+}
+
+// Every word comes from surface_pixel whichever pixels the program loads
+static void load_surface_pixel(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand dest, const int dest_offset, const spv::Id buffer_idx, const spv::Id addr, const uint32_t nb_components) {
+    const spv::Id u32 = b.makeUintType(32);
+    const spv::Id f32 = b.makeFloatType(32);
+    const spv::Id uvec2 = b.makeVectorType(u32, 2);
+    const spv::Id zero = b.makeIntConstant(0);
+    const spv::Id one = b.makeUintConstant(1);
+    const spv::Id two = b.makeUintConstant(2);
+    const spv::Id layout = upscaled_entry(b, params, buffer_idx, 2);
+    const spv::Id rows_and_texel = b.createCompositeExtract(layout, u32, 1);
+    const spv::Id texel_bytes = b.createBinOp(spv::OpBitwiseAnd, u32, rows_and_texel, b.makeUintConstant(0xFFFF));
+    const spv::Id last_row = b.createBinOp(spv::OpISub, u32, b.createBinOp(spv::OpShiftRightLogical, u32, rows_and_texel, b.makeUintConstant(16)), one);
+
+    const spv::Id twice = b.createBinOp(spv::OpIMul, uvec2, b.createLoad(utils.surface_pixel, spv::NoPrecision), make_uniform_vector_from_type(b, uvec2, 2u));
+    const spv::Id centre = b.createBinOp(spv::OpIAdd, uvec2, twice, make_uniform_vector_from_type(b, uvec2, 1u));
+    const spv::Id pixel = b.createBinOp(spv::OpShiftRightLogical, uvec2, b.createBinOp(spv::OpIMul, uvec2, centre, upscaled_entry(b, params, buffer_idx, 4)), make_uniform_vector_from_type(b, uvec2, 17u));
+    const spv::Id row = b.createBuiltinCall(u32, utils.std_builtins, GLSLstd450UMin, { b.createCompositeExtract(pixel, u32, 1), last_row });
+    const spv::Id offset = b.createBinOp(spv::OpIAdd, u32, b.createBinOp(spv::OpIMul, u32, row, b.createCompositeExtract(layout, u32, 0)), b.createBinOp(spv::OpIMul, u32, b.createCompositeExtract(pixel, u32, 0), texel_bytes));
+    const spv::Id pointer = b.createUnaryOp(spv::OpBitcast, make_or_get_buffer_ptr(b, utils, 4), add_uvec2_uint(b, upscaled_entry(b, params, buffer_idx, 0), offset));
+    const spv::Id texel = b.createLoad(create_access_chain(b, spv::StorageClassPhysicalStorageBuffer, pointer, { zero, zero }), spv::NoPrecision, spv::MemoryAccessAlignedMask, spv::ScopeMax, 4);
+
+    const spv::Id at = b.createBinOp(spv::OpIAdd, u32, b.createCompositeExtract(upscaled_entry(b, params, buffer_idx, 1), u32, 0), b.createUnaryOp(spv::OpBitcast, u32, addr));
+    const spv::Id first_word = b.createBinOp(spv::OpShiftRightLogical, u32, at, two);
+    const spv::Id word_mask = b.createBinOp(spv::OpISub, u32, b.createBinOp(spv::OpShiftRightLogical, u32, texel_bytes, two), one);
+    for (uint32_t done = 0; done < nb_components; done += 4, dest.num += 4) {
+        const uint32_t count = std::min(nb_components - done, 4u);
+        std::vector<spv::Id> words;
+        for (uint32_t i = 0; i < count; i++) {
+            const spv::Id word = b.createBinOp(spv::OpBitwiseAnd, u32, b.createBinOp(spv::OpIAdd, u32, first_word, b.makeUintConstant(done + i)), word_mask);
+            words.push_back(b.createVectorExtractDynamic(texel, f32, word));
+        }
+        store(b, params, utils, features, dest, count == 1 ? words[0] : b.createCompositeConstruct(b.makeVectorType(f32, count), words), (1 << count) - 1, dest_offset);
+    }
+}
+
+void store_pixel_depth(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const spv::Id depth) {
+    const spv::Id u32 = b.makeUintType(32);
+    const spv::Id zero = b.makeIntConstant(0);
+    const spv::Id pixel = b.createLoad(utils.surface_pixel, spv::NoPrecision);
+    const spv::Id row = b.createBinOp(spv::OpIMul, u32, b.createCompositeExtract(pixel, u32, 1), b.createCompositeExtract(upscaled_program_entry(b, params, 2), u32, 0));
+    const spv::Id offset = b.createBinOp(spv::OpIAdd, u32, row, b.createBinOp(spv::OpIMul, u32, b.createCompositeExtract(pixel, u32, 0), b.makeUintConstant(4)));
+    const spv::Id pointer = b.createUnaryOp(spv::OpBitcast, make_or_get_buffer_ptr(b, utils, 1, 4, true), add_uvec2_uint(b, upscaled_program_entry(b, params, 1), offset));
+    b.createStore(depth, create_access_chain(b, spv::StorageClassPhysicalStorageBuffer, pointer, { zero, zero }), spv::MemoryAccessAlignedMask, spv::ScopeMax, 4);
+}
+
 void buffer_address_access(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand dest, int dest_offset, spv::Id addr, uint32_t component_size, uint32_t nb_components, int buffer_idx, bool is_buffer_store) {
     if (is_buffer_store && utils.drop_buffer_stores)
         return;
-    const spv::Id store_condition = (is_buffer_store && buffer_stores_at_guest_pixel_centre && params.frag_coord_id != spv::NoResult && utils.vertex_stores == spv::NoResult)
+    spv::Id store_condition = (is_buffer_store && buffer_stores_at_guest_pixel_centre && params.frag_coord_id != spv::NoResult && utils.vertex_stores == spv::NoResult)
         ? holds_guest_pixel_centre(b, params, utils)
         : spv::NoResult;
+    spv::Id on_surface_pixel = spv::NoResult;
     const auto store_to_buffer = [&](const spv::Id data, const spv::Id pointer) {
         if (store_condition == spv::NoResult) {
             b.createStore(data, pointer, spv::MemoryAccessAlignedMask, spv::ScopeMax, 4);
@@ -735,6 +837,12 @@ void buffer_address_access(spv::Builder &b, const SpirvShaderParameters &params,
         spv::Builder::If centre(store_condition, spv::SelectionControlMaskNone, b);
         b.createStore(data, pointer, spv::MemoryAccessAlignedMask, spv::ScopeMax, 4);
         centre.makeEndIf();
+        if (on_surface_pixel == spv::NoResult || b.getNumComponents(data) != 1)
+            return;
+        spv::Builder::If pixel(on_surface_pixel, spv::SelectionControlMaskNone, b);
+        const spv::Id bits = b.createBinOp(spv::OpBitwiseAnd, b.makeUintType(32), b.createUnaryOp(spv::OpBitcast, b.makeUintType(32), data), b.makeUintConstant(0xFFFFFF));
+        store_pixel_depth(b, params, utils, b.createBinOp(spv::OpFDiv, b.makeFloatType(32), b.createUnaryOp(spv::OpConvertUToF, b.makeFloatType(32), bits), b.makeFloatConstant(16777215.0f)));
+        pixel.makeEndIf();
     };
     const spv::Id i32 = b.makeIntType(32);
     const spv::Id u32 = b.makeUintType(32);
@@ -768,10 +876,30 @@ void buffer_address_access(spv::Builder &b, const SpirvShaderParameters &params,
         buffer_idx_val = b.makeIntConstant(buffer_idx);
     }
 
-    buffer_address = utils::create_access_chain(b, spv::StorageClassUniform, params.render_info_id, { b.makeIntConstant(params.buffer_addresses_id), buffer_idx_val });
-    buffer_address = b.createLoad(buffer_address, spv::NoPrecision);
+    buffer_address = load_buffer_table(b, params, buffer_idx_val);
     // add the offset from the base address
     buffer_address = add_uvec2_int(b, buffer_address, addr);
+
+    std::unique_ptr<spv::Builder::If> surface_pixel_load;
+    if (utils.upscaled_run != spv::NoResult) {
+        if (!utils.upscaled_address)
+            utils.upscaled_address = make_upscaled_address_func(b, params, utils);
+        const spv::Id bool_type = b.makeBoolType();
+        const spv::Id has_copy = b.createBinOp(spv::OpINotEqual, bool_type, b.createCompositeExtract(upscaled_entry(b, params, buffer_idx_val, 2), u32, 1), b.makeUintConstant(0));
+        const spv::Id upscaled_run = b.createLoad(utils.upscaled_run, spv::NoPrecision);
+        on_surface_pixel = b.createBinOp(spv::OpLogicalAnd, bool_type, has_copy, b.createBinOp(spv::OpIEqual, bool_type, upscaled_run, b.makeUintConstant(UPSCALED_RUN_PIXEL)));
+        if (!is_buffer_store && component_size == sizeof(uint32_t)) {
+            surface_pixel_load = std::make_unique<spv::Builder::If>(on_surface_pixel, spv::SelectionControlMaskNone, b);
+            load_surface_pixel(b, params, utils, features, dest, dest_offset, buffer_idx_val, addr, nb_components);
+            surface_pixel_load->makeBeginElse();
+        }
+        const spv::Id on_copies = b.createBinOp(spv::OpINotEqual, bool_type, upscaled_run, b.makeUintConstant(UPSCALED_RUN_GUEST_MEMORY));
+        const spv::Id use_copy = b.createBinOp(spv::OpLogicalAnd, bool_type, on_copies, has_copy);
+        const spv::Id upscaled = b.createFunctionCall(utils.upscaled_address, { buffer_idx_val, addr });
+        buffer_address = b.createTriOp(spv::OpSelect, b.getTypeId(buffer_address), b.createCompositeConstruct(b.makeVectorType(bool_type, 2), { use_copy, use_copy }), upscaled, buffer_address);
+        if (store_condition != spv::NoResult)
+            store_condition = b.createTriOp(spv::OpSelect, bool_type, on_copies, b.createBinOp(spv::OpLogicalNotEqual, bool_type, has_copy, on_surface_pixel), store_condition);
+    }
 
     if (component_size == sizeof(uint32_t)) {
         spv::Id aligned_low_bits = b.createCompositeExtract(buffer_address, u32, 0);
@@ -822,6 +950,8 @@ void buffer_address_access(spv::Builder &b, const SpirvShaderParameters &params,
                 store(b, params, utils, features, dest, accessed, (1 << nb_components) - 1, dest_offset);
             }
         }
+        if (surface_pixel_load)
+            surface_pixel_load->makeEndIf();
     } else {
         if (is_buffer_store) {
             LOG_ERROR("non-32 bit buffer store is not implemented! Please report it to the devs.");

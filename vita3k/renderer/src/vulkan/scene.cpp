@@ -99,6 +99,7 @@ void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *
             context.curr_vert_ublock.set_buffer_address(block_num, buffer_address);
         } else {
             context.curr_frag_ublock.set_buffer_address(block_num, buffer_address);
+            context.frag_buffer_addresses[block_num] = data.address();
         }
     } else {
         const uint32_t offset_start_upload = offset * 4;
@@ -597,6 +598,10 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
             context.draw_rect_y1 = std::max(context.draw_rect_y1, y1);
             context.note_half_pixel_origin(x0, y0, x1, y1);
         }
+        context.last_viewport = (vx0 == 0 && vy0 == 0) ? vk::Extent2D(vx1, vy1) : vk::Extent2D();
+        if (context.main_viewport_lead == 0)
+            context.main_viewport = context.last_viewport;
+        context.main_viewport_lead += context.main_viewport == context.last_viewport ? 1 : -1;
     }
     context.scene_has_drawn = true;
 
@@ -758,7 +763,12 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     if (use_memory_mapping) {
         const bool pad_table = context.state.features.pad_buffer_address_table;
         context.curr_vert_ublock.set_buffer_count(shader::RenderVertUniformBlockExtended::get_table_entries(vert_render_data->buffer_count, pad_table));
-        context.curr_frag_ublock.set_buffer_count(shader::RenderFragUniformBlockExtended::get_table_entries(frag_render_data->buffer_count, pad_table));
+        uint16_t frag_entries = shader::RenderFragUniformBlockExtended::get_table_entries(frag_render_data->buffer_count, pad_table);
+        if (frag_render_data->derives_depth_from_memory) {
+            context.state.surface_cache.fill_upscaled_table(context, *frag_render_data, frag_entries);
+            frag_entries += shader::upscaled_table_entries(frag_render_data->buffer_count);
+        }
+        context.curr_frag_ublock.set_buffer_count(frag_entries);
     }
 
     if (context.state.features.use_texture_viewport) {

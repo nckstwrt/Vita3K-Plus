@@ -202,6 +202,8 @@ struct Atrac9DecoderState : public DecoderState {
     void export_state(Atrac9DecoderSavedState *dest);
     void load_state(const Atrac9DecoderSavedState *src);
 
+    static bool is_valid_config(uint32_t config_data);
+
     explicit Atrac9DecoderState(uint32_t config_data);
     ~Atrac9DecoderState() override;
 };

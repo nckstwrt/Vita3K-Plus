@@ -344,6 +344,8 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     }
 
     if (lookup_result.has_value()) {
+        if (!is_vertex)
+            context.state.surface_cache.enlarge_layer(context, texture.data_addr << 2, *lookup_result);
         const bool needs_nearest = lookup_result->is_raw_bits || !context.state.texture_cache.format_supports_linear_filter(lookup_result->format);
         context.state.texture_cache.cache_and_bind_sampler(texture, needs_nearest);
     } else {

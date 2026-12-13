@@ -47,6 +47,17 @@ struct SpirvUtilFunctions {
     int loop_depth = 0;
     bool vertex_store_in_loop = false;
     bool drop_buffer_stores = false;
+
+    // what the current run reads (UpscaledRun)
+    spv::Id upscaled_run = spv::NoResult;
+    spv::Id surface_pixel = spv::NoResult;
+    spv::Function *upscaled_address{ nullptr };
+};
+
+enum UpscaledRun : uint32_t {
+    UPSCALED_RUN_GUEST_MEMORY,
+    UPSCALED_RUN_AREA,
+    UPSCALED_RUN_PIXEL
 };
 
 spv::Id finalize(spv::Builder &b, spv::Id first, spv::Id second, const Swizzle4 swizz, spv::Id offset, const Imm4 dest_mask);
@@ -59,6 +70,9 @@ spv::Id unpack(spv::Builder &b, SpirvUtilFunctions &utils, const FeatureState &f
 spv::Id unpack_one(spv::Builder &b, SpirvUtilFunctions &utils, const FeatureState &features, spv::Id scalar, const DataType type);
 spv::Id pack_one(spv::Builder &b, SpirvUtilFunctions &utils, const FeatureState &features, spv::Id vec, const DataType source_type);
 
+spv::Id load_buffer_table(spv::Builder &b, const SpirvShaderParameters &params, spv::Id entry);
+spv::Id upscaled_program_entry(spv::Builder &b, const SpirvShaderParameters &params, int field);
+void store_pixel_depth(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, spv::Id depth);
 spv::Id fetch_memory(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, spv::Id addr);
 void buffer_address_access(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand dest, int dest_offset, spv::Id addr, uint32_t component_size, uint32_t nb_components, int buffer_idx = -1, bool is_buffer_store = false);
 

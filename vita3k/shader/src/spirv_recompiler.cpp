@@ -587,6 +587,15 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
                 res_multiplier = b.createCompositeConstruct(v4, { res_multiplier, res_multiplier, one, one });
 
                 pa_iter_var = b.createBinOp(spv::OpFDiv, v4, pa_iter_var, res_multiplier);
+
+                // a memory address computed from the position needs the centre of the guest pixel
+                if (usse::get_dynamic_uniform_buffers(program) != 0) {
+                    const spv::Id v2 = b.makeVectorType(f32, 2);
+                    spv::Id guest_xy = b.createOp(spv::OpVectorShuffle, v2, { { true, pa_iter_var }, { true, pa_iter_var }, { false, 0 }, { false, 1 } });
+                    guest_xy = b.createBuiltinCall(v2, utils.std_builtins, GLSLstd450Floor, { guest_xy });
+                    guest_xy = b.createBinOp(spv::OpFAdd, v2, guest_xy, utils::make_uniform_vector_from_type(b, v2, 0.5f));
+                    pa_iter_var = b.createOp(spv::OpVectorShuffle, v4, { { true, guest_xy }, { true, pa_iter_var }, { false, 0 }, { false, 1 }, { false, 4 }, { false, 5 } });
+                }
             } else {
                 spv::Decoration precision = (get_data_type_size(pa_dtype) < 4 && !features.force_full_precision) ? spv::DecorationRelaxedPrecision : spv::NoPrecision;
                 pa_iter_var = b.createVariable(precision, spv::StorageClassInput, pa_iter_type, pa_name.c_str());
@@ -1250,7 +1259,11 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
     const spv::Id u32 = b.makeUintType(32);
     const spv::Id uvec2 = b.makeVectorType(u32, 2);
     const spv::Id vec2 = b.makeVectorType(f32, 2);
-    const uint16_t table_entries = RenderFragUniformBlockExtended::get_table_entries(buffer_count, features.pad_buffer_address_table);
+    uint16_t table_entries = RenderFragUniformBlockExtended::get_table_entries(buffer_count, features.pad_buffer_address_table);
+    if (translation_state.is_vulkan && features.enable_memory_mapping && usse::derives_depth_from_memory(program)) {
+        spv_params.upscaled_table = table_entries;
+        table_entries += upscaled_table_entries(static_cast<uint16_t>(buffer_count));
+    }
     spv::Id buffer_addresses_type = 0;
     if (buffer_count > 0) {
         buffer_addresses_type = b.makeArrayType(uvec2, b.makeUintConstant(table_entries), 0);

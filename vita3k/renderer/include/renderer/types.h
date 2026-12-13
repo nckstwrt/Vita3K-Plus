@@ -205,6 +205,7 @@ struct FragmentProgram : ShaderProgram {
     SceGxmOutputRegisterFormat output_register_format = SCE_GXM_OUTPUT_REGISTER_FORMAT_DECLARED;
     SceGxmMultisampleMode multisample_mode = SCE_GXM_MULTISAMPLE_NONE;
     uint8_t color_write_mask = 0xF;
+    bool derives_depth_from_memory = false;
 };
 
 struct VertexProgram : ShaderProgram {

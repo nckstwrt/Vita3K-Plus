@@ -110,7 +110,6 @@ EXPORT(int, sceCtrlGetWirelessControllerInfo, SceCtrlWirelessControllerInfo *pIn
         CtrlState &state = emuenv.ctrl;
         for (auto i = 0; i < state.controllers_num; i++)
             pInfo->connected[i] = SCE_CTRL_WIRELESS_INFO_CONNECTED;
-        // the keyboard plays as controller 1 in PS TV mode
         pInfo->connected[0] = SCE_CTRL_WIRELESS_INFO_CONNECTED;
     }
 

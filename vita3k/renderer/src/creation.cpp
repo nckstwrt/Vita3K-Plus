@@ -375,6 +375,7 @@ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProg
     layout_ssbo_offset_from_uniform_buffer_sizes(fp->uniform_buffer_sizes, fp->uniform_buffer_data_offsets, fp->max_total_uniform_buffer_storage);
     fp->dynamic_uniform_buffers = shader::usse::get_dynamic_uniform_buffers(program);
     fp->written_uniform_buffers = shader::usse::get_written_uniform_buffers(program);
+    fp->derives_depth_from_memory = shader::usse::derives_depth_from_memory(program);
     fp->textures_used = gxp::get_textures_used(program);
     fp->texture_count = std::bit_width(fp->textures_used.to_ulong());
 

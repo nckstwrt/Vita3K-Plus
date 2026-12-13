@@ -214,6 +214,7 @@ spv::Id USSETranslatorVisitor::vtst_impl(Instruction inst, ExtPredicate pred, in
     const DataType store_data_type = inst.opr.dest.type;
 
     bool has_4_comp = std::popcount(load_mask) == 4;
+    const Imm4 alu_load_mask = (inst.opcode == Opcode::VDP || inst.opcode == Opcode::VF16DP) ? 0b1111 : load_mask;
 
     static const spv::Op tb_comp_ops[3][2][4] = {
         { { spv::OpFOrdNotEqual,
@@ -252,7 +253,7 @@ spv::Id USSETranslatorVisitor::vtst_impl(Instruction inst, ExtPredicate pred, in
     // 0 - alway pass
     // 1 - zero
     // 2 - non-zero
-    // the sign test reads only the sign bit, so a positive test without a zero test also passes zero
+    // the sign test only reads the sign bit so a positive test also passes zero
     const bool compare_include_equal = (zero_test == 1) || (zero_test == 0 && sign_test == 2);
 
     // Sign test number
@@ -298,13 +299,13 @@ spv::Id USSETranslatorVisitor::vtst_impl(Instruction inst, ExtPredicate pred, in
     } else {
         if (mask) {
             LOG_DISASM("{:016x}: {}{}.{}zero.{}.{} {} {} {}", m_instr, disasm::e_predicate_str(pred), disasm::opcode_str(inst.opcode), used_comp_str, disasm::data_type_str(store_data_type),
-                disasm::data_type_str(load_data_type), disasm::operand_to_str(inst.opr.dest, load_mask), disasm::operand_to_str(inst.opr.src1, load_mask), disasm::operand_to_str(inst.opr.src2, load_mask));
+                disasm::data_type_str(load_data_type), disasm::operand_to_str(inst.opr.dest, load_mask), disasm::operand_to_str(inst.opr.src1, alu_load_mask), disasm::operand_to_str(inst.opr.src2, alu_load_mask));
         } else {
             LOG_DISASM("{:016x}: {}{}.{}zero.{} p{} {} {}", m_instr, disasm::e_predicate_str(pred), disasm::opcode_str(inst.opcode), used_comp_str, disasm::data_type_str(load_data_type),
-                inst.opr.dest.num, disasm::operand_to_str(inst.opr.src1, load_mask), disasm::operand_to_str(inst.opr.src2, load_mask));
+                inst.opr.dest.num, disasm::operand_to_str(inst.opr.src1, alu_load_mask), disasm::operand_to_str(inst.opr.src2, alu_load_mask));
         }
 
-        lhs = do_alu_op(inst, load_mask, has_4_comp ? 0b1111 : 0b1);
+        lhs = do_alu_op(inst, alu_load_mask, has_4_comp ? 0b1111 : 0b1);
 
         const spv::Id c0_type = utils::make_vector_or_scalar_type(m_b, m_b.makeFloatType(32), has_4_comp ? 4 : 1);
         spv::Id c0 = utils::make_uniform_vector_from_type(m_b, c0_type, 0.0f);
@@ -494,27 +495,29 @@ bool USSETranslatorVisitor::vtstmsk(
     // input is always 4 in case of a dot product instruction
     const bool is_vdp = (inst.opcode == Opcode::VDP || inst.opcode == Opcode::VF16DP);
     const bool output_4 = (alu_sel == 0 && tst_mask_type == 2);
+    const bool byte_mask = (alu_sel == 0 && tst_mask_type == 0);
 
-    spv::Id pred_result = vtst_impl(inst, pred, zero_test, sign_test, (is_vdp || output_4) ? 0b1111 : 0b1, true);
+    spv::Id pred_result = vtst_impl(inst, pred, zero_test, sign_test, (is_vdp || output_4 || byte_mask) ? 0b1111 : 0b1, true);
+
+    if (byte_mask) {
+        // one test per byte (stored as a float so the register bookkeeping is unchanged)
+        spv::Id packed = m_b.makeUintConstant(0);
+        for (uint32_t channel = 0; channel < 4; channel++) {
+            const spv::Id passed = m_b.createCompositeExtract(pred_result, m_b.makeBoolType(), channel);
+            const spv::Id byte = m_b.createOp(spv::OpSelect, type_ui32, { passed, m_b.makeUintConstant(0xFFu << (channel * 8)), m_b.makeUintConstant(0) });
+            packed = m_b.createBinOp(spv::OpBitwiseOr, type_ui32, packed, byte);
+        }
+        inst.opr.dest.type = DataType::F32;
+        store(inst.opr.dest, m_b.createUnaryOp(spv::OpBitcast, type_f32, packed));
+        return true;
+    }
 
     spv::Id output_type;
     spv::Id zeros;
     spv::Id ones;
-    bool f32_mask_bits = false;
     switch (load_data_type) {
     case DataType::F16:
     case DataType::F32:
-        if (tst_mask_type == 0) {
-            const bool half = load_data_type == DataType::F16;
-            output_type = m_b.makeUintType(32);
-            zeros = m_b.makeUintConstant(0);
-            ones = m_b.makeUintConstant(half ? 0xFFFFu : 0xFFFFFFFFu);
-            if (half)
-                inst.opr.dest.type = DataType::UINT16;
-            else
-                f32_mask_bits = true;
-            break;
-        }
         output_type = type_f32;
         if (output_4)
             output_type = m_b.makeVectorType(output_type, 4);
@@ -558,9 +561,6 @@ bool USSETranslatorVisitor::vtstmsk(
     }
 
     pred_result = m_b.createOp(spv::OpSelect, output_type, { pred_result, ones, zeros });
-    // the f32 mask is stored as the float it replaces so the register bookkeeping is unchanged
-    if (f32_mask_bits)
-        pred_result = m_b.createUnaryOp(spv::OpBitcast, type_f32, pred_result);
 
     store(inst.opr.dest, pred_result);
 

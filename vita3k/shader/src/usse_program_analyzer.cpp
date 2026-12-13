@@ -18,6 +18,7 @@
 #include <gxm/functions.h>
 #include <gxm/types.h>
 #include <shader/gxp_parser.h>
+#include <shader/uniform_block.h>
 #include <shader/usse_decoder_helpers.h>
 #include <shader/usse_program_analyzer.h>
 #include <shader/usse_types.h>
@@ -379,6 +380,24 @@ std::uint32_t get_written_uniform_buffers(const SceGxmProgram &program) {
             blocks |= 1u << (parameter.resource_index + SCE_GXM_UNIFORM_BUFFER_OFFSET);
     }
     return blocks;
+}
+
+bool derives_depth_from_memory(const SceGxmProgram &program) {
+    const bool writes_depth = program.is_depth_replace_used() || (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE);
+    if (!program.is_fragment() || !writes_depth || program.is_discard_used() || program.is_frag_color_used() || get_dynamic_uniform_buffers(program) == 0)
+        return false;
+
+    UniformBufferSizes sizes;
+    if (get_uniform_buffer_sizes(program, sizes) > MAX_UPSCALED_BUFFERS)
+        return false;
+
+    const auto varyings = program.vertex_varyings();
+    auto descriptor = varyings->frag_attribute_descriptor();
+    for (std::uint32_t i = 0; i < varyings->varyings_count; i++, descriptor++) {
+        if ((descriptor->attribute_info & 0x4000F000) == 0xD000)
+            return true;
+    }
+    return false;
 }
 
 void get_attribute_informations(const SceGxmProgram &program, AttributeInformationMap &locmap) {

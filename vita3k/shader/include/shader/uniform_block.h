@@ -62,11 +62,17 @@ enum FragUniformFieldId : uint32_t {
     FRAG_UNIFORM_color_write_mask
 };
 
+constexpr uint16_t MAX_UPSCALED_BUFFERS = 8;
+constexpr uint16_t UPSCALED_BUFFER_ENTRIES = 5;
+constexpr uint16_t upscaled_table_entries(const uint16_t buffer_count) {
+    return UPSCALED_BUFFER_ENTRIES * buffer_count + 3;
+}
+
 template <typename T>
 struct UniformBlockExtended {
     T base_block;
 
-    uint64_t buffer_addresses[SCE_GXM_REAL_MAX_UNIFORM_BUFFER + 1] = {};
+    uint64_t buffer_addresses[SCE_GXM_REAL_MAX_UNIFORM_BUFFER + 1 + upscaled_table_entries(MAX_UPSCALED_BUFFERS)] = {};
     std::pair<float, float> viewport_ratio[SCE_GXM_MAX_TEXTURE_UNITS] = {};
     std::pair<float, float> viewport_offset[SCE_GXM_MAX_TEXTURE_UNITS] = {};
     bool changed = false;
