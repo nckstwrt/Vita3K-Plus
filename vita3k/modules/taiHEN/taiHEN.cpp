@@ -165,12 +165,23 @@ static bool is_svc_stub(const uint32_t *stub) {
     return stub[0] == 0xef000000 && stub[1] == 0xe1a0f00e;
 }
 
+static std::string get_module_name(EmuEnvState &emuenv, const char *module_name) {
+    if (module_name)
+        return module_name;
+    const std::lock_guard<std::mutex> kernel_lock(emuenv.kernel.mutex);
+    for (const auto &[_, mod] : emuenv.kernel.loaded_modules) {
+        if (mod->info.path == "app0:" + emuenv.self_path)
+            return mod->info.module_name;
+    }
+    return {};
+}
+
 // Find the import stub address for a given NID within a specific module
-static Address find_import_stub_in_module(EmuEnvState &emuenv, const char *module_name, uint32_t func_nid) {
+static Address find_import_stub_in_module(EmuEnvState &emuenv, const std::string &module_name, uint32_t func_nid) {
     // Find the module UID
     SceUID mod_uid = -1;
     for (const auto &[uid, mod] : emuenv.kernel.loaded_modules) {
-        if (std::string(mod->info.module_name) == module_name) {
+        if (mod->info.module_name == module_name) {
             mod_uid = uid;
             break;
         }
@@ -493,7 +504,7 @@ EXPORT(SceUID, taiHookFunctionExportForUser, Ptr<uint32_t> p_hook, Ptr<void> arg
         return SCE_KERNEL_ERROR_ERROR;
 
     auto *hargs = reinterpret_cast<TaiHookArgs *>(args.get(emuenv.mem));
-    const char *module_name = Ptr<const char>(hargs->module_name).get(emuenv.mem);
+    const std::string module_name = get_module_name(emuenv, Ptr<const char>(hargs->module_name).get(emuenv.mem));
     uint32_t func_nid = hargs->func_nid;
     Address hook_func = hargs->hook_func;
 
@@ -541,7 +552,7 @@ EXPORT(SceUID, taiHookFunctionImportForUser, Ptr<uint32_t> p_hook, Ptr<void> arg
         return SCE_KERNEL_ERROR_ERROR;
 
     auto *hargs = reinterpret_cast<TaiHookArgs *>(args.get(emuenv.mem));
-    const char *module_name = Ptr<const char>(hargs->module_name).get(emuenv.mem);
+    const std::string module_name = get_module_name(emuenv, Ptr<const char>(hargs->module_name).get(emuenv.mem));
     uint32_t func_nid = hargs->func_nid;
     Address hook_func = hargs->hook_func;
 
@@ -625,9 +636,10 @@ EXPORT(SceUID, taiHookFunctionOffsetForUser, Ptr<uint32_t> p_hook, Ptr<void> arg
 
 EXPORT(int, taiGetModuleInfo, const char *module, Ptr<void> info) {
     TRACY_FUNC(taiGetModuleInfo, module, info);
-    if (!module || !info) {
+    if (!info) {
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     }
+    const std::string module_name = get_module_name(emuenv, module);
 
     auto info_ptr = info.get(emuenv.mem);
     uint32_t user_size = *reinterpret_cast<uint32_t *>(info_ptr);
@@ -649,7 +661,7 @@ EXPORT(int, taiGetModuleInfo, const char *module, Ptr<void> info) {
         const std::lock_guard<std::mutex> kernel_lock(emuenv.kernel.mutex);
         const auto &loaded_modules = emuenv.kernel.loaded_modules;
         for (const auto &[uid, mod] : loaded_modules) {
-            if (std::string(mod->info.module_name) == module) {
+            if (mod->info.module_name == module_name) {
                 // Find module_nid via reverse lookup in module_uid_by_nid
                 uint32_t mod_nid = 0;
                 {
@@ -664,7 +676,7 @@ EXPORT(int, taiGetModuleInfo, const char *module, Ptr<void> info) {
                 fill_info(uid, mod->info.module_name, mod_nid,
                     mod->info.segments[0].vaddr.address(),
                     mod->info.segments[0].memsz);
-                LOG_DEBUG("taiGetModuleInfo: found LLE module '{}' uid={} nid=0x{:08X}", module, uid, mod_nid);
+                LOG_DEBUG("taiGetModuleInfo: found LLE module '{}' uid={} nid=0x{:08X}", module_name, uid, mod_nid);
                 return 0;
             }
         }
@@ -677,12 +689,12 @@ EXPORT(int, taiGetModuleInfo, const char *module, Ptr<void> info) {
     if (state) {
         const std::lock_guard<std::mutex> lock(state->mutex);
         SceUID synthetic_uid = state->alloc_uid();
-        fill_info(synthetic_uid, module, 0, 0, 0);
-        LOG_WARN("taiGetModuleInfo: '{}' is HLE, returning synthetic uid={} (patches won't work)", module, synthetic_uid);
+        fill_info(synthetic_uid, module_name.c_str(), 0, 0, 0);
+        LOG_WARN("taiGetModuleInfo: '{}' is HLE, returning synthetic uid={} (patches won't work)", module_name, synthetic_uid);
         return 0;
     }
 
-    LOG_WARN("taiGetModuleInfo: module '{}' not found", module);
+    LOG_WARN("taiGetModuleInfo: module '{}' not found", module_name);
     return SCE_KERNEL_ERROR_MODULEMGR_NO_MOD;
 }
 
