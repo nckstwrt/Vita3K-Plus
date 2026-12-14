@@ -26,6 +26,7 @@
 
 #include <util/log.h>
 
+#include <bit>
 #include <cstring>
 
 EXPORT(int, ksceGUIDClose) {
@@ -112,7 +113,9 @@ EXPORT(SceUID, ksceKernelAllocMemBlock, const char *name, SceKernelMemBlockType 
         }
     }
 
-    alignment = std::max(alignment, size & -size);
+    // sysmem aligns by size only up to 1 MiB, and not in CDRAM
+    if (type != SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW)
+        alignment = std::max<SceSize>(alignment, std::min<SceSize>(std::bit_floor(size), MiB(1)));
 
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
     const auto guard = std::lock_guard<std::mutex>(state->mutex);
