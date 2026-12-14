@@ -52,6 +52,13 @@ struct SpirvUtilFunctions {
     spv::Id upscaled_run = spv::NoResult;
     spv::Id surface_pixel = spv::NoResult;
     spv::Function *upscaled_address{ nullptr };
+
+    // Shader interlock: loads the framebuffer colour
+    spv::Function *load_frag_color{ nullptr };
+    // the open block in front of the top level branch or loop being translated while the lock is not taken
+    spv::Block *before_branch{ nullptr };
+    // a discarded pixel must release the lock like any other so it only skips its writes
+    spv::Id pixel_killed = spv::NoResult;
 };
 
 enum UpscaledRun : uint32_t {
@@ -59,6 +66,10 @@ enum UpscaledRun : uint32_t {
     UPSCALED_RUN_AREA,
     UPSCALED_RUN_PIXEL
 };
+
+// Starts the interlocked section at the first use of the output registers but always outside of the program's branches and loops
+void take_lock(spv::Builder &b, SpirvUtilFunctions &utils);
+void kill_pixel(spv::Builder &b, const SpirvUtilFunctions &utils, const char *name);
 
 spv::Id finalize(spv::Builder &b, spv::Id first, spv::Id second, const Swizzle4 swizz, spv::Id offset, const Imm4 dest_mask);
 spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand op, const Imm4 dest_mask, int shift_offset);

@@ -774,6 +774,52 @@ bool VKSurfaceCache::try_upload_guest_content(ColorSurfaceCacheInfo &info, MemSt
     return true;
 }
 
+void VKSurfaceCache::name_image(TracedImage &named) const {
+    const auto is = [&](const vkutil::Image *image, const char *role, const Address address) {
+        if (!image || image->image != named.image)
+            return false;
+        named.role = role;
+        named.address = address;
+        named.width = image->width;
+        named.height = image->height;
+        named.format = image->format;
+        return true;
+    };
+    for (const auto &[address, info] : color_address_lookup) {
+        if (is(&info->texture, "colour surface", address) || is(info->raw_image.get(), "raw words of colour surface", address)
+            || is(info->blit_image.get(), "resized colour surface", address) || is(info->enlarged.get(), "enlarged colour surface", address))
+            return;
+        for (const CastedTexture &cast : info->casted_textures) {
+            if (is(&cast.texture, "copy of colour surface", address))
+                return;
+        }
+    }
+    for (const auto &[address, cube] : cube_textures) {
+        if (is(&cube.texture, "cube of colour surfaces", address))
+            return;
+    }
+    for (const auto &[address, info] : depth_address_lookup) {
+        if (is(&info->texture, "depth surface", address) || is(info->sample_rate_copy.get(), "resampled depth surface", address) || is(info->stored_copy.get(), "stored depth surface", address))
+            return;
+        for (const DepthSurfaceView &view : info->read_surfaces) {
+            if (is(&view.depth_view, "copy of depth surface", address))
+                return;
+        }
+    }
+}
+
+const char *VKSurfaceCache::name_compute_pipeline(const vk::Pipeline pipeline) const {
+    if (pipeline == reinterpret_pipeline)
+        return "compute: typeless copy";
+    if (pipeline == depth_alias_pipeline)
+        return "compute: depth words";
+    if (pipeline == stencil_upload_pipeline)
+        return "compute: depth or stencil upload";
+    if (pipeline == enlarge_pipeline)
+        return "compute: layer enlarging";
+    return "compute: screen filter";
+}
+
 void VKSurfaceCache::note_scene_draw_rect(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     if (!last_written_surface)
         return;

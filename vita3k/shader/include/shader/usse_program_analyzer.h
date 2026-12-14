@@ -243,6 +243,8 @@ std::uint32_t get_written_uniform_buffers(const SceGxmProgram &program);
 bool derives_depth_from_memory(const SceGxmProgram &program);
 
 bool writes_depth(const SceGxmProgram &program);
+bool has_kill(const SceGxmProgram &program);
+bool has_loop(const SceGxmProgram &program);
 
 void analyze(USSEBlockNode &root, USSEOffset end_offset, const AnalyzeReadFunction &read_func);
 } // namespace shader::usse

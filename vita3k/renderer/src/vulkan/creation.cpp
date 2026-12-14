@@ -346,6 +346,7 @@ bool create(std::unique_ptr<FragmentProgram> &fp, VKState &state, const SceGxmPr
     // compute blending hash, as it will be used for the pipeline hash
     fp_vk->blending_hash = XXH_INLINE_XXH3_64bits(&fp_vk->blending, sizeof(vk::PipelineColorBlendAttachmentState));
     fp_vk->depth_mirror = shader::uses_depth_mirror(program, state.features);
+    fp_vk->fetches_without_lock = shader::fetches_color_without_lock(program, state.features);
     return true;
 }
 

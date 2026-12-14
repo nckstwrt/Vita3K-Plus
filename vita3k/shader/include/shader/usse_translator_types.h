@@ -24,6 +24,7 @@
 
 namespace spv {
 typedef unsigned int Id;
+class Function;
 } // namespace spv
 
 namespace shader::usse {
@@ -90,6 +91,8 @@ struct SpirvShaderParameters {
     std::uint32_t frag_input_pa_regs = 0;
     // number of output (o) registers holding the framebuffer colour loaded at entry
     std::uint32_t frag_color_out_regs = 0;
+    // With shader interlock the framebuffer colour is loaded by this function (once the lock is taken)
+    spv::Function *load_frag_color = nullptr;
 
     std::map<std::uint32_t, SpirvUniformBufferInfo> buffers;
 

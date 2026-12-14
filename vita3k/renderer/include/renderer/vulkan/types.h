@@ -490,6 +490,7 @@ struct VKContext : public renderer::Context {
     vk::RenderPassBeginInfo curr_renderpass_info;
     // only useful if shader interlock is enabled, to know if we need to transition
     bool last_draw_was_framebuffer_fetch;
+    bool last_draw_fetched_without_lock = false;
 
     explicit VKContext(VKState &state, MemState &mem);
     // TODO: properly destroy the context
@@ -555,5 +556,6 @@ struct VKFragmentProgram : public renderer::FragmentProgram {
     vk::PipelineColorBlendAttachmentState blending;
     uint64_t blending_hash;
     bool depth_mirror = false;
+    bool fetches_without_lock = false;
 };
 } // namespace renderer::vulkan

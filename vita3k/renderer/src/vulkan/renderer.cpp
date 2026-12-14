@@ -769,6 +769,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         bool support_float_controls = false;
         bool support_pipeline_library = false;
         bool support_extended_dynamic_state = false;
+        bool support_checkpoints = false;
+        bool support_fault_dump = false;
         const std::map<std::string_view, bool *> optional_extensions = {
             { vk::KHRGetMemoryRequirements2ExtensionName, &temp_bool },
             // can be used by vma to improve performance
@@ -795,6 +797,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             { VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, &support_pipeline_library },
             { VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, &support_graphics_pipeline_library },
             { VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, &support_extended_dynamic_state },
+            // tells what the GPU was working on when the device is lost
+            { VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME, &support_checkpoints },
 #ifdef __APPLE__
             // Needed to create the MoltenVK device
             { vk::KHRPortabilitySubsetExtensionName, &temp_bool },
@@ -979,6 +983,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         if (support_device_fault) {
             auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFaultFeaturesEXT>();
             support_device_fault = static_cast<bool>(props.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault);
+            support_fault_dump = static_cast<bool>(props.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFaultVendorBinary);
         }
         support_address_binding_report &= has_features2_khr && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDebugUtilsMessengerEXT != nullptr;
         if (support_address_binding_report) {
@@ -1034,7 +1039,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
                 vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT{
                     .pipelineCreationCacheControl = VK_TRUE },
                 vk::PhysicalDeviceFaultFeaturesEXT{
-                    .deviceFault = VK_TRUE },
+                    .deviceFault = VK_TRUE,
+                    .deviceFaultVendorBinary = support_fault_dump },
                 vk::PhysicalDeviceAddressBindingReportFeaturesEXT{
                     .reportAddressBinding = VK_TRUE },
                 vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{
@@ -1087,6 +1093,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             device = physical_device.createDevice(device_info.get());
         }
         VULKAN_HPP_DEFAULT_DISPATCHER.init(device);
+        if (support_checkpoints)
+            gpu_trace.start(*this);
 
         device_loss_trace.evictions.resize(DEVICE_LOSS_EVICTION_RING);
         if (support_address_binding_report) {
@@ -1108,7 +1116,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
                 support_address_binding_report = false;
             }
         }
-        LOG_INFO("[DEVLOSS] device fault report {}, address binding report {}", support_device_fault ? "on" : "off", support_address_binding_report ? "on" : "off");
+        LOG_INFO("[DEVLOSS] device fault report {}, address binding report {}, GPU work markers {}", support_device_fault ? "on" : "off", support_address_binding_report ? "on" : "off", support_checkpoints ? "on" : "off");
     }
 
     // Get Queues
@@ -2602,11 +2610,12 @@ void VKState::report_device_loss(const char *where) {
         LOG_CRITICAL("[DEVLOSS] fault counts: {} - {} address(es), {} vendor info(s), vendor binary {} bytes", vk::to_string(vk::Result(res)), counts.addressInfoCount, counts.vendorInfoCount, counts.vendorBinarySize);
         std::vector<VkDeviceFaultAddressInfoEXT> address_infos(counts.addressInfoCount);
         std::vector<VkDeviceFaultVendorInfoEXT> vendor_infos(counts.vendorInfoCount);
-        counts.vendorBinarySize = 0;
+        std::vector<uint8_t> vendor_dump(static_cast<size_t>(counts.vendorBinarySize));
         VkDeviceFaultInfoEXT info{};
         info.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
         info.pAddressInfos = address_infos.empty() ? nullptr : address_infos.data();
         info.pVendorInfos = vendor_infos.empty() ? nullptr : vendor_infos.data();
+        info.pVendorBinaryData = vendor_dump.empty() ? nullptr : vendor_dump.data();
         res = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT(device, &counts, &info);
         LOG_CRITICAL("[DEVLOSS] fault: {} - \"{}\"", vk::to_string(vk::Result(res)), std::string(info.description, strnlen(info.description, VK_MAX_DESCRIPTION_SIZE)));
         for (uint32_t i = 0; i < counts.addressInfoCount && i < address_infos.size(); i++) {
@@ -2618,7 +2627,13 @@ void VKState::report_device_loss(const char *where) {
             const VkDeviceFaultVendorInfoEXT &v = vendor_infos[i];
             LOG_CRITICAL("[DEVLOSS] vendor fault {}: \"{}\" code 0x{:X} data 0x{:X}", i, std::string(v.description, strnlen(v.description, VK_MAX_DESCRIPTION_SIZE)), v.vendorFaultCode, v.vendorFaultData);
         }
+        if (!vendor_dump.empty()) {
+            const fs::path dump_path = log_path / "gpu_crash_dump.bin";
+            fs_utils::dump_data(dump_path, vendor_dump.data(), static_cast<std::streamsize>(std::min<uint64_t>(counts.vendorBinarySize, vendor_dump.size())));
+            LOG_CRITICAL("[DEVLOSS] the driver's crash dump was saved to {}", dump_path);
+        }
     }
+    gpu_trace.report(general_queue);
 
     std::vector<uint64_t> fault_handles;
     {

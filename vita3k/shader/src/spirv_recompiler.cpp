@@ -992,6 +992,12 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
 
             translation_state.last_frag_data_id = last_frag_data;
         } else if (features.support_shader_interlock || features.support_texture_barrier) {
+            spv::Block *const inputs_block = b.getBuildPoint();
+            if (features.should_use_shader_interlock()) {
+                spv::Block *load_block;
+                parameters.load_frag_color = b.makeFunctionEntry(spv::NoPrecision, b.makeVoidType(), "load_frag_color", spv::LinkageTypeMax, {}, {}, &load_block);
+            }
+
             // Create a global sampler, which is our color attachment
             spv::Id color_attachment = create_builtin_sampler(b, features, translation_state, "f_colorAttachment");
             b.addDecoration(color_attachment, spv::DecorationCoherent);
@@ -1085,6 +1091,13 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
                     cond_builder.makeEndIf();
                     source = 0;
                 }
+            }
+
+            if (parameters.load_frag_color) {
+                store_source_result();
+                source = spv::NoResult;
+                b.makeReturn(false);
+                b.setBuildPoint(inputs_block);
             }
         } else {
             // Try to initialize outs[0] to some nice value. In case the GPU has garbage data for our shader
@@ -1845,6 +1858,26 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
         color = b.createOp(spv::OpVectorShuffle, b.getTypeId(color), operands);
     }
 
+    if (features.use_mask_bit) {
+        // Discard masked fragments
+        spv::Id current_coord = translate_state.frag_coord_id;
+        spv::Id i32 = b.makeIntegerType(32, true);
+        spv::Id v2i32 = b.makeVectorType(i32, 2);
+        current_coord = b.createUnaryOp(spv::OpConvertFToS, b.makeVectorType(i32, 4), b.createLoad(current_coord, spv::NoPrecision));
+        current_coord = b.createOp(spv::OpVectorShuffle, v2i32, { { true, current_coord }, { true, current_coord }, { false, 0 }, { false, 1 } });
+
+        spv::Id sampled_type = b.makeFloatType(32);
+        spv::Id v4 = b.makeVectorType(sampled_type, 4);
+        spv::Id texel = b.createOp(spv::OpImageRead, v4, { b.createLoad(translate_state.mask_id, spv::NoPrecision), current_coord });
+        spv::Id rezero = b.makeFloatConstant(0.5f);
+        spv::Id zero = b.makeCompositeConstant(v4, { rezero, rezero, rezero, rezero });
+        spv::Id pred = b.createOp(spv::OpFOrdLessThan, b.makeVectorType(b.makeBoolType(), 4), { texel, zero });
+        spv::Id pred2 = b.createUnaryOp(spv::OpAll, b.makeBoolType(), pred);
+        spv::Builder::If cond_builder(pred2, spv::SelectionControlMaskNone, b);
+        utils::kill_pixel(b, utils, "discard");
+        cond_builder.makeEndIf();
+    }
+
     if (program.is_frag_color_used() && features.should_use_shader_interlock()) {
         spv::Id signed_i32 = b.makeIntType(32);
         spv::Id coord_id = b.createLoad(translate_state.frag_coord_id, spv::NoPrecision);
@@ -1867,7 +1900,12 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
             const spv::Id bit = b.createBinOp(spv::OpBitwiseAnd, u32, mask_u, b.makeUintConstant(1u << channel));
             channel_enabled.push_back(b.createBinOp(spv::OpINotEqual, bool_type, bit, b.makeUintConstant(0)));
         }
-        const spv::Id channel_mask = b.createCompositeConstruct(bvec4, channel_enabled);
+        spv::Id channel_mask = b.createCompositeConstruct(bvec4, channel_enabled);
+        if (utils.pixel_killed != spv::NoResult) {
+            // a discarded pixel keeps its colour
+            const spv::Id alive = b.createUnaryOp(spv::OpLogicalNot, bool_type, b.createLoad(utils.pixel_killed, spv::NoPrecision));
+            channel_mask = b.createBinOp(spv::OpLogicalAnd, bvec4, channel_mask, b.createCompositeConstruct(bvec4, { alive, alive, alive, alive }));
+        }
         const spv::Id dst_color = b.createOp(spv::OpImageRead, v4f, { b.createLoad(translate_state.color_attachment_id, spv::NoPrecision), translated_id });
         const auto merge_with_dst = [&](const spv::Id new_color) {
             return b.createTriOp(spv::OpSelect, v4f, channel_mask, new_color, dst_color);
@@ -1930,26 +1968,6 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
 
             b.createStore(color, out_u16_raw);
         }
-    }
-
-    if (features.use_mask_bit) {
-        // Discard masked fragments
-        spv::Id current_coord = translate_state.frag_coord_id;
-        spv::Id i32 = b.makeIntegerType(32, true);
-        spv::Id v2i32 = b.makeVectorType(i32, 2);
-        current_coord = b.createUnaryOp(spv::OpConvertFToS, b.makeVectorType(i32, 4), b.createLoad(current_coord, spv::NoPrecision));
-        current_coord = b.createOp(spv::OpVectorShuffle, v2i32, { { true, current_coord }, { true, current_coord }, { false, 0 }, { false, 1 } });
-
-        spv::Id sampled_type = b.makeFloatType(32);
-        spv::Id v4 = b.makeVectorType(sampled_type, 4);
-        spv::Id texel = b.createOp(spv::OpImageRead, v4, { b.createLoad(translate_state.mask_id, spv::NoPrecision), current_coord });
-        spv::Id rezero = b.makeFloatConstant(0.5f);
-        spv::Id zero = b.makeCompositeConstant(v4, { rezero, rezero, rezero, rezero });
-        spv::Id pred = b.createOp(spv::OpFOrdLessThan, b.makeVectorType(b.makeBoolType(), 4), { texel, zero });
-        spv::Id pred2 = b.createUnaryOp(spv::OpAll, b.makeBoolType(), pred);
-        spv::Builder::If cond_builder(pred2, spv::SelectionControlMaskNone, b);
-        b.makeStatementTerminator(spv::OpKill, "discard");
-        cond_builder.makeEndIf();
     }
 
     b.makeReturn(false);
@@ -2336,7 +2354,7 @@ static spv::Function *make_vert_store_finalize_function(spv::Builder &b, Transla
     return func;
 }
 
-static spv::Function *make_frag_initialize_function(spv::Builder &b, TranslationState &translate_state) {
+static spv::Function *make_frag_initialize_function(spv::Builder &b, const utils::SpirvUtilFunctions &utils, TranslationState &translate_state) {
     std::vector<std::vector<spv::Decoration>> decorations;
 
     spv::Block *frag_init_block;
@@ -2364,13 +2382,13 @@ static spv::Function *make_frag_initialize_function(spv::Builder &b, Translation
     spv::Id pred = b.createOp(spv::OpLogicalAnd, booltype, { b.createBinOp(spv::OpFOrdNotEqual, booltype, b.createLoad(front_disabled, spv::NoPrecision), zero), front_facing });
 
     spv::Builder::If front_disabled_cond_builder(pred, spv::SelectionControlMaskNone, b);
-    b.makeStatementTerminator(spv::OpKill, "kill");
+    utils::kill_pixel(b, utils, "kill");
     front_disabled_cond_builder.makeEndIf();
 
     pred = b.createOp(spv::OpLogicalAnd, booltype, { b.createBinOp(spv::OpFOrdNotEqual, booltype, b.createLoad(back_disabled, spv::NoPrecision), zero), b.createUnaryOp(spv::OpLogicalNot, booltype, front_facing) });
 
     spv::Builder::If back_disabled_cond_builder(pred, spv::SelectionControlMaskNone, b);
-    b.makeStatementTerminator(spv::OpKill, "kill");
+    utils::kill_pixel(b, utils, "kill");
     back_disabled_cond_builder.makeEndIf();
 
     b.makeReturn(false);
@@ -2498,8 +2516,8 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
         // core in spv 1.3
         b.addExtension("SPV_KHR_storage_buffer_storage_class");
 
-    // Lock/unlock and read texel for shader interlock. Texture barrier will have glTextureBarrier() called so we don't
-    // have to worry too much. Texture barrier will not be accurate and may be broken though.
+    // Texture barrier will have glTextureBarrier() called so we don't have to worry too much.
+    // Texture barrier will not be accurate and may be broken though.
     if (program_type == SceGxmProgramType::Fragment) {
         // in Vulkan, the coordinate (-1,-1) is in the top-left quadrant whereas it is in the bottom left quadrant in opengl
         if (translation_state.is_vulkan)
@@ -2507,26 +2525,32 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
         else
             b.addExecutionMode(spv_func_main, spv::ExecutionModeOriginLowerLeft);
 
+        const bool needs_near_clip = translation_state.is_vulkan && !features.support_clip_distance;
+        const bool fetches_from_image = program.is_frag_color_used() && features.should_use_shader_interlock();
+        const bool interlocked = fetches_from_image && !fetches_color_without_lock(program, features);
+        if (interlocked && (!translation_state.is_vulkan || needs_near_clip || features.use_mask_bit || usse::has_kill(program)))
+            utils.pixel_killed = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, b.makeBoolType(), "pixel_killed", b.makeBoolConstant(false));
+
         // no gl_ClipDistance on Mali so drop the fragments in front of the GXM near plane which the vertex program could not clip
-        if (translation_state.is_vulkan && !features.support_clip_distance) {
+        if (needs_near_clip) {
             const spv::Id near_clip_in = b.createVariable(spv::NoPrecision, spv::StorageClassInput, b.makeFloatType(32), "v_NearClip");
             b.addDecoration(near_clip_in, spv::DecorationLocation, NEAR_CLIP_VARYING_LOCATION);
             translation_state.interfaces.push_back(near_clip_in);
             const spv::Id in_front = b.createBinOp(spv::OpFOrdLessThan, b.makeBoolType(), b.createLoad(near_clip_in, spv::NoPrecision), b.makeFloatConstant(0.0f));
             spv::Builder::If near_clip_cond(in_front, spv::SelectionControlMaskNone, b);
-            b.makeStatementTerminator(spv::OpKill, "near_clip");
+            utils::kill_pixel(b, utils, "near_clip");
             near_clip_cond.makeEndIf();
         }
 
-        if (program.is_frag_color_used() && features.should_use_shader_interlock()) {
+        if (interlocked) {
+            b.addExtension("SPV_EXT_fragment_shader_interlock");
+            b.addCapability(spv::CapabilityFragmentShaderSampleInterlockEXT);
             b.addExecutionMode(spv_func_main, spv::ExecutionModeSampleInterlockOrderedEXT);
+        }
+        if (fetches_from_image) {
             // early tests would ignore the depth the program writes
             if (!(translation_state.is_vulkan && uses_depth_mirror(program, features)))
                 b.addExecutionMode(spv_func_main, spv::ExecutionModeEarlyFragmentTests);
-            b.addExtension("SPV_EXT_fragment_shader_interlock");
-            b.addCapability(spv::CapabilityFragmentShaderSampleInterlockEXT);
-
-            b.createNoResultOp(spv::OpBeginInvocationInterlockEXT);
         } else if (usse::early_tests_for_buffer_stores && translation_state.is_vulkan && features.enable_memory_mapping
             && (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) && !program.is_discard_used() && !program.is_depth_replace_used()) {
             b.addExecutionMode(spv_func_main, spv::ExecutionModeEarlyFragmentTests);
@@ -2545,7 +2569,7 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
     if (!translation_state.is_maskupdate) {
         if (program.is_fragment()) {
             if (!translation_state.is_vulkan)
-                begin_hook_func = make_frag_initialize_function(b, translation_state);
+                begin_hook_func = make_frag_initialize_function(b, utils, translation_state);
 
             end_hook_func = make_frag_finalize_function(b, parameters, program, utils, features, translation_state);
         } else if (translation_state.is_vulkan && emulates_vertex_stores(program, features) && translation_state.hints->vertex_store_pass) {

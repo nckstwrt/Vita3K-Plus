@@ -165,6 +165,26 @@ static const SpirvVarRegBank *get_reg_bank(const shader::usse::SpirvShaderParame
     }
 }
 
+void take_lock(spv::Builder &b, SpirvUtilFunctions &utils) {
+    spv::Function *const load_frag_color = std::exchange(utils.load_frag_color, nullptr);
+    if (!load_frag_color)
+        return;
+
+    spv::Block *const build_point = b.getBuildPoint();
+    if (utils.before_branch)
+        b.setBuildPoint(utils.before_branch);
+    b.createNoResultOp(spv::OpBeginInvocationInterlockEXT);
+    b.createFunctionCall(load_frag_color, {});
+    b.setBuildPoint(build_point);
+}
+
+void kill_pixel(spv::Builder &b, const SpirvUtilFunctions &utils, const char *name) {
+    if (utils.pixel_killed != spv::NoResult)
+        b.createStore(b.makeBoolConstant(true), utils.pixel_killed);
+    else
+        b.makeStatementTerminator(spv::OpKill, name);
+}
+
 static spv::Function *make_fx10_unpack_func(spv::Builder &b, const SpirvUtilFunctions &utils, const FeatureState &features) {
     std::vector<std::vector<spv::Decoration>> decorations;
 
@@ -828,6 +848,10 @@ void buffer_address_access(spv::Builder &b, const SpirvShaderParameters &params,
     spv::Id store_condition = (is_buffer_store && buffer_stores_at_guest_pixel_centre && params.frag_coord_id != spv::NoResult && utils.vertex_stores == spv::NoResult)
         ? holds_guest_pixel_centre(b, params, utils)
         : spv::NoResult;
+    if (is_buffer_store && utils.pixel_killed != spv::NoResult) {
+        const spv::Id alive = b.createUnaryOp(spv::OpLogicalNot, b.makeBoolType(), b.createLoad(utils.pixel_killed, spv::NoPrecision));
+        store_condition = store_condition == spv::NoResult ? alive : b.createBinOp(spv::OpLogicalAnd, b.makeBoolType(), store_condition, alive);
+    }
     spv::Id on_surface_pixel = spv::NoResult;
     const auto store_to_buffer = [&](const spv::Id data, const spv::Id pointer) {
         if (store_condition == spv::NoResult) {
@@ -1531,6 +1555,9 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
         extract_swizz = SWIZZLE_CHANNEL_4_DEFAULT;
     }
 
+    if (op.bank == RegisterBank::OUTPUT)
+        take_lock(b, utils);
+
     spv::Id first_pass = spv::NoResult;
     spv::Id connected_friend = spv::NoResult;
     spv::Id bank_base = *get_reg_bank(params, op.bank);
@@ -1702,6 +1729,9 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
         dest.num <<= 2;
         off <<= 2;
     }
+
+    if (dest.bank == RegisterBank::OUTPUT)
+        take_lock(b, utils);
 
     const std::size_t size_comp = get_data_type_size(dest.type);
 

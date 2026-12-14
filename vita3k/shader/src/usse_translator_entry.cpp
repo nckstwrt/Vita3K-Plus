@@ -22,6 +22,7 @@
 #include <gxm/types.h>
 #include <shader/decoder_detail.h>
 #include <shader/matcher.h>
+#include <shader/spirv_recompiler.h>
 #include <shader/uniform_block.h>
 #include <shader/usse_disasm.h>
 #include <shader/usse_translator.h>
@@ -919,10 +920,38 @@ spv::Id USSERecompiler::get_condition_value(const std::uint8_t pred, const bool 
     return pred_v;
 }
 
+// Leaves an open block in front of a top level branch or loop for take_lock
+class BranchScope {
+public:
+    BranchScope(spv::Builder &b, utils::SpirvUtilFunctions &utils)
+        : b(b)
+        , utils(utils) {
+        if (!utils.load_frag_color || utils.before_branch)
+            return;
+        utils.before_branch = b.getBuildPoint();
+        branch = &b.makeNewBlock();
+        b.setBuildPoint(branch);
+    }
+    ~BranchScope() {
+        if (!branch)
+            return;
+        spv::Block *const end = b.getBuildPoint();
+        b.setBuildPoint(std::exchange(utils.before_branch, nullptr));
+        b.createBranch(true, branch);
+        b.setBuildPoint(end);
+    }
+
+private:
+    spv::Builder &b;
+    utils::SpirvUtilFunctions &utils;
+    spv::Block *branch = nullptr;
+};
+
 void USSERecompiler::compile_code_node(const usse::USSECodeNode &code) {
     if (code.size == 0)
         return;
 
+    std::optional<BranchScope> scope;
     std::unique_ptr<spv::Builder::If> cond_builder;
 
     if (code.condition != 0) {
@@ -932,6 +961,7 @@ void USSERecompiler::compile_code_node(const usse::USSECodeNode &code) {
         // TODO: remove this hack and solve this properly
         constexpr uint64_t sop3_opcode = 0b10001;
         if (code.size > 1 || (inst[code.offset] >> 59) != sop3_opcode) {
+            scope.emplace(b, visitor.m_util_funcs);
             spv::Id pred_v = get_condition_value(code.condition);
             cond_builder = std::make_unique<spv::Builder::If>(pred_v, spv::SelectionControlMaskNone, b);
         }
@@ -986,6 +1016,7 @@ void USSERecompiler::compile_continue_node(const usse::USSEContinueNode &node) {
 }
 
 void USSERecompiler::compile_conditional_node(const usse::USSEConditionalNode &cond) {
+    const BranchScope scope(b, visitor.m_util_funcs);
     spv::Builder::If if_builder(get_condition_value(cond.negif_condition(), true), spv::SelectionControlMaskNone, b);
     compile_block(*cond.if_block());
 
@@ -998,6 +1029,7 @@ void USSERecompiler::compile_conditional_node(const usse::USSEConditionalNode &c
 }
 
 void USSERecompiler::compile_loop_node(const usse::USSELoopNode &loop) {
+    const BranchScope scope(b, visitor.m_util_funcs);
     spv::Builder::LoopBlocks loops = b.makeNewLoop();
 
     b.createBranch(true, &loops.head);
@@ -1114,7 +1146,9 @@ static spv::Id test_depth_mirror(spv::Builder &b, const SpirvShaderParameters &p
     b.createStore(b.createBinOp(spv::OpLogicalOr, bool_type, less_or_equal, greater), passed_var);
     inside_builder.makeEndIf();
 
-    const spv::Id passed = b.createLoad(passed_var, spv::NoPrecision);
+    spv::Id passed = b.createLoad(passed_var, spv::NoPrecision);
+    if (utils.pixel_killed != spv::NoResult)
+        passed = b.createBinOp(spv::OpLogicalAnd, bool_type, passed, b.createUnaryOp(spv::OpLogicalNot, bool_type, b.createLoad(utils.pixel_killed, spv::NoPrecision)));
     spv::Builder::If passed_builder(passed, spv::SelectionControlMaskNone, b);
     b.createFunctionCall(end_hook_func, {});
     spv::Builder::If write_builder(b.createBinOp(spv::OpLogicalAnd, bool_type, inside, parameters.depth_write_constant), spv::SelectionControlMaskNone, b);
@@ -1233,6 +1267,15 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
         b.createStore(b.createCompositeExtract(frag_coord, b.makeFloatType(32), 2), recomp.visitor.frag_depth_id);
     }
 
+    const bool interlocked = parameters.load_frag_color && !fetches_color_without_lock(program, features);
+    if (interlocked)
+        utils.load_frag_color = parameters.load_frag_color;
+    else if (parameters.load_frag_color)
+        b.createFunctionCall(parameters.load_frag_color, {});
+    // overlapping pixels must not mix up what they read and write in guest memory
+    if (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE)
+        utils::take_lock(b, utils);
+
     for (uint32_t phase = 0; phase < static_cast<uint32_t>(ShaderPhase::Max); ++phase) {
         const auto cur_phase_code = shader_code[phase];
 
@@ -1251,6 +1294,11 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
             }
 
             recomp.reset(cur_phase_code.first, cur_phase_code.second);
+            if (interlocked) {
+                // the lock must start and end in the entry point
+                recomp.compile_block(recomp.tree_block_node);
+                continue;
+            }
             spv::Function *phase_function = recomp.compile_program_function();
             if (upscaled_depth)
                 run_for_upscaled_depth(b, parameters, utils, phase_function, recomp.visitor.frag_depth_id);
@@ -1259,13 +1307,15 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
         }
     }
 
+    utils::take_lock(b, utils);
+
     // We reach the end
     // Call end hook. If it's discard, this is not even called, so no worry
     const spv::Id depth_passed = parameters.depth_mirror_id != 0 ? test_depth_mirror(b, parameters, utils, recomp.visitor.frag_depth_id, end_hook_func) : spv::NoResult;
     if (depth_passed == spv::NoResult)
         b.createFunctionCall(end_hook_func, {});
 
-    if (features.should_use_shader_interlock() && program.is_fragment() && program.is_frag_color_used())
+    if (interlocked)
         b.createNoResultOp(spv::OpEndInvocationInterlockEXT);
 
     if (depth_passed != spv::NoResult) {

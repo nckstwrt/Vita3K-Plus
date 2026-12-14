@@ -19,6 +19,7 @@ add_library(
 	src/vulkan/allocator.cpp
 	src/vulkan/context.cpp
 	src/vulkan/creation.cpp
+	src/vulkan/gpu_trace.cpp
 	src/vulkan/gxm_to_vulkan.cpp
 	src/vulkan/pipeline_cache.cpp
 	src/vulkan/renderer.cpp

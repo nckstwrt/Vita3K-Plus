@@ -96,6 +96,11 @@ inline bool uses_depth_mirror(const SceGxmProgram &program, const FeatureState &
         && program.is_frag_color_used() && usse::writes_depth(program);
 }
 
+inline bool fetches_color_without_lock(const SceGxmProgram &program, const FeatureState &features) {
+    return features.should_use_shader_interlock() && program.is_fragment() && program.is_frag_color_used()
+        && usse::has_loop(program) && !usse::writes_depth(program);
+}
+
 usse::SpirvCode generate_vertex_store_fragment_shader(int slots);
 
 } // namespace shader

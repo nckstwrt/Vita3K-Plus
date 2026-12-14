@@ -45,6 +45,7 @@ struct VKState;
 struct Viewport;
 struct PostSurfaceSyncRequest;
 struct BufferSyncRequest;
+struct TracedImage;
 using CallbackRequestFunction = std::function<void()>;
 
 // used for in-shader texture viewport
@@ -525,6 +526,9 @@ public:
     void refresh_casts_drawn_over(uint64_t scene_timestamp, int32_t x0, int32_t y0, int32_t x1, int32_t y1, bool exact_coordinates);
     void reset_current_target_casts();
     void note_cpu_write(Address address);
+
+    void name_image(TracedImage &named) const;
+    const char *name_compute_pipeline(vk::Pipeline pipeline) const;
 
     void mark_current_surface_blended() {
         if (last_written_surface)

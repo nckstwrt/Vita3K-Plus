@@ -178,14 +178,35 @@ static bool is_depthf(const std::uint64_t inst) {
     return (inst >> 59) == 0b11111 && ((inst >> (32 + 20)) & 0b11) == 0b11 && ((inst >> (32 + 24)) & 0b111) == 0b011;
 }
 
-bool writes_depth(const SceGxmProgram &program) {
+static bool has_instruction(const SceGxmProgram &program, bool (*const matches)(std::uint64_t)) {
     const std::uint64_t *primary = program.primary_program_start();
     for (std::uint32_t i = 0; i < program.primary_program_instr_count; i++) {
-        if (is_depthf(primary[i]))
+        if (matches(primary[i]))
             return true;
     }
     for (const std::uint64_t *inst = program.secondary_program_start(); inst < program.secondary_program_end(); inst++) {
-        if (is_depthf(*inst))
+        if (matches(*inst))
+            return true;
+    }
+    return false;
+}
+
+bool writes_depth(const SceGxmProgram &program) {
+    return has_instruction(program, is_depthf);
+}
+
+bool has_kill(const SceGxmProgram &program) {
+    return has_instruction(program, is_kill);
+}
+
+bool has_loop(const SceGxmProgram &program) {
+    const std::uint64_t *primary = program.primary_program_start();
+    const bool has_calls = has_instruction(program, is_return);
+    for (std::uint32_t i = 0; i < program.primary_program_instr_count; i++) {
+        std::uint8_t pred = 0;
+        std::int32_t offset = 0;
+        // a branch to the first instruction of a program with a return is a call
+        if (is_branch(primary[i], pred, offset) && offset < 0 && !(has_calls && i + offset == 0))
             return true;
     }
     return false;

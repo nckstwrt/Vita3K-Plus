@@ -20,6 +20,7 @@
 #include <renderer/state.h>
 #include <renderer/types.h>
 
+#include <renderer/vulkan/gpu_trace.h>
 #include <renderer/vulkan/overlay_renderer.h>
 #include <renderer/vulkan/pipeline_cache.h>
 #include <renderer/vulkan/screen_renderer.h>
@@ -199,6 +200,7 @@ struct VKState : public renderer::State {
     bool support_address_binding_report = false;
     vk::DebugUtilsMessengerEXT address_binding_messenger{};
     DeviceLossTrace device_loss_trace;
+    GpuTrace gpu_trace;
     bool is_mesa_turnip = false;
     // Turnip Adreno 6xx fix: a draw that switches pipeline waits for the draws before it
     bool wait_on_pipeline_switch = false;

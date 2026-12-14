@@ -632,6 +632,11 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         context.depth_mirror_stale = true;
     const bool depth_mirror_refresh = depth_mirror_draw && context.depth_mirror_stale;
 
+    // a program which reads the framebuffer without the lock must not overlap with the draws around it
+    const bool fetches_without_lock = reinterpret_cast<const VKFragmentProgram *>(fragment_program.fragment_program.get())->fetches_without_lock;
+    const bool keep_apart = fetches_without_lock || context.last_draw_fetched_without_lock;
+    context.last_draw_fetched_without_lock = fetches_without_lock;
+
     if (context.state.features.preserve_f16_nan_as_u16) {
         const VKFragmentProgram &vk_frag_program = *reinterpret_cast<VKFragmentProgram *>(fragment_program.fragment_program.get());
         if (vk_frag_program.blending.blendEnable)
@@ -652,9 +657,16 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         // the fragment shader is using programmable blending with a subpass input
         fetch_barrier(context);
     } else if (context.state.features.support_shader_interlock
-        && (fragment_program_gxp.is_frag_color_used() != context.last_draw_was_framebuffer_fetch || depth_mirror_refresh)) {
+        && (fragment_program_gxp.is_frag_color_used() != context.last_draw_was_framebuffer_fetch || depth_mirror_refresh || keep_apart)) {
         // restart the render pass to act as a barrier
         context.render_cmd.endRenderPass();
+        if (keep_apart) {
+            const vk::MemoryBarrier barrier{
+                .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite
+            };
+            context.render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eFragmentShader, {}, barrier, {}, {});
+        }
         if (depth_mirror_refresh)
             context.refresh_depth_mirror();
 
@@ -716,8 +728,10 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         if (new_pipeline != context.current_pipeline) {
             context.current_pipeline = new_pipeline;
 
-            if (new_pipeline != nullptr)
+            if (new_pipeline != nullptr) {
                 context.render_cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, context.current_pipeline);
+                context.state.gpu_trace.add_pipeline(context, type);
+            }
         }
     }
 
@@ -904,6 +918,7 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     }
     context.last_draw_pipeline = context.current_pipeline;
 
+    context.state.gpu_trace.count_draw(static_cast<uint32_t>(count) * instance_count);
     if (split_draw) {
         draw_reading_split(context, split_size, static_cast<uint32_t>(count), instance_count, vertex_offset, split_chunked);
     } else {

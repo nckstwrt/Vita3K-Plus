@@ -173,7 +173,7 @@ bool USSETranslatorVisitor::kill(
     LOG_DISASM("{:016x}: KILL {}", m_instr, disasm::s_predicate_str(pred));
 
     m_b.setDebugSourceLocation(m_recompiler.cur_pc, nullptr);
-    m_b.makeStatementTerminator(spv::OpKill, "kill");
+    utils::kill_pixel(m_b, m_util_funcs, "kill");
 
     return true;
 }
