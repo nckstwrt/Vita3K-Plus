@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <kernel/types.h>
 #include <limits>
@@ -75,13 +76,12 @@ static bool preempt_turn_over(const PreemptTarget &t) {
 }
 
 static SceInt32 preempt_user_cores(const SceInt32 affinity) {
-    const SceInt32 cores = affinity & SCE_KERNEL_CPU_MASK_USER_ALL;
+    const SceInt32 cores = affinity & SCE_KERNEL_CPU_MASK_ALL;
     return cores ? cores : SCE_KERNEL_CPU_MASK_USER_ALL;
 }
 
 int preempt_core_count(const SceInt32 affinity) {
-    const SceInt32 cores = preempt_user_cores(affinity);
-    return ((cores & 0x10000) != 0) + ((cores & 0x20000) != 0) + ((cores & 0x40000) != 0);
+    return std::popcount(static_cast<uint32_t>(preempt_user_cores(affinity)));
 }
 
 std::vector<ThreadStatePtr> preempt_runnable_threads(KernelState &kernel, const ThreadState *caller) {

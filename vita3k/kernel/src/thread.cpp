@@ -27,6 +27,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -499,7 +500,7 @@ void sched_maybe_yield(SceInt32 affinity_mask, bool enabled, CPUState *cpu) {
 // Per-core lock: On a Vita two threads pinned to the same single core never run at the same time
 // This can cause issues with libfios2 (as its callback and i/o scheduler can deadlock)
 namespace {
-constexpr int CORE_LOCK_CORES = 3;
+constexpr int CORE_LOCK_CORES = 4;
 constexpr int64_t CORE_LOCK_BEHIND_HLE_NS = 2'000'000;
 constexpr int64_t CORE_LOCK_HLE_TAKEOVER_NS = 20'000'000;
 constexpr int64_t CORE_LOCK_HARD_TAKEOVER_NS = 2'000'000'000;
@@ -588,11 +589,8 @@ int64_t core_now_ns() {
 }
 
 int core_of(const SceInt32 affinity) {
-    const uint32_t cores = static_cast<uint32_t>(affinity) & SCE_KERNEL_CPU_MASK_USER_ALL;
-    if (!cores || (cores & (cores - 1)))
-        return -1;
-    return cores == 0x10000 ? 0 : cores == 0x20000 ? 1
-                                                   : 2;
+    const uint32_t cores = static_cast<uint32_t>(affinity) & SCE_KERNEL_CPU_MASK_ALL;
+    return std::has_single_bit(cores) ? first_core(affinity) : -1;
 }
 
 std::string core_thread_desc(const ThreadState *t) {
@@ -876,6 +874,11 @@ void core_lock_forget(const ThreadState *t) {
     }
 }
 } // namespace
+
+int first_core(const SceInt32 affinity) {
+    const uint32_t cores = static_cast<uint32_t>(affinity) & SCE_KERNEL_CPU_MASK_ALL;
+    return cores ? std::countr_zero(cores) - 16 : 0;
+}
 
 void core_lock_begin_boot(const uint32_t boot) {
     {
@@ -1220,7 +1223,7 @@ constexpr int64_t START_PREEMPT_FILE_WAIT_NS = 2'000'000;
 std::atomic<int64_t> g_start_preempt_last_cap_log_ns{ 0 };
 
 SceInt32 start_user_cores(const SceInt32 affinity) {
-    const SceInt32 cores = affinity & SCE_KERNEL_CPU_MASK_USER_ALL;
+    const SceInt32 cores = affinity & SCE_KERNEL_CPU_MASK_ALL;
     return cores ? cores : SCE_KERNEL_CPU_MASK_USER_ALL;
 }
 

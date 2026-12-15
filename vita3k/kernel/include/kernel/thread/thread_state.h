@@ -54,6 +54,7 @@ void cpu_pool_close(KernelState &kernel);
 void cpu_pool_invalidate(KernelState &kernel, Address start, size_t length);
 void start_preempt_file_call(const char *export_name);
 int preempt_core_count(SceInt32 affinity);
+int first_core(SceInt32 affinity);
 std::vector<std::shared_ptr<ThreadState>> preempt_runnable_threads(KernelState &kernel, const ThreadState *caller);
 void core_lock_begin_boot(uint32_t boot);
 bool core_lock_shares_core(SceInt32 a, SceInt32 b);

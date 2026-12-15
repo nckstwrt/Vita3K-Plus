@@ -500,10 +500,7 @@ EXPORT(SceInt32, _sceKernelGetThreadInfo, SceUID threadId, Ptr<SceKernelThreadIn
     info->currentPriority = thread->priority;
     info->initCpuAffinityMask = thread->affinity_mask; // Todo Give init affinity
     info->currentCpuAffinityMask = thread->affinity_mask;
-    const uint32_t user_cpus = (static_cast<uint32_t>(thread->affinity_mask) >> 16) & 0x7;
-    info->currentCpuId = (user_cpus & 1) ? 0 : (user_cpus & 2) ? 1
-        : (user_cpus & 4)                                      ? 2
-                                                               : 0;
+    info->currentCpuId = first_core(thread->affinity_mask);
     info->lastExecutedCpuId = info->currentCpuId;
     info->entry = SceKernelThreadEntry(thread->entry_point);
     switch (status) {
@@ -990,7 +987,7 @@ EXPORT(SceInt32, sceKernelChangeThreadCpuAffinityMask, SceUID thid, SceInt32 aff
 
     const SceInt32 old_affinity = thread->affinity_mask;
 
-    if (affinity_mask & ~SCE_KERNEL_CPU_MASK_USER_ALL)
+    if (affinity_mask & ~SCE_KERNEL_CPU_MASK_ALL)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CPU_AFFINITY_MASK);
 
     thread->affinity_mask = affinity_mask;
@@ -1144,7 +1141,7 @@ EXPORT(int, sceKernelCreateThreadForUser, const char *name, SceKernelThreadEntry
         return kernel_refuse(export_name, "priority outside the user range", SCE_KERNEL_ERROR_ILLEGAL_PRIORITY);
     if (options->stack_size <= 0)
         return kernel_refuse(export_name, "stack size of 0 or less", SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE);
-    if (options->cpu_affinity_mask & ~SCE_KERNEL_CPU_MASK_USER_ALL) {
+    if (options->cpu_affinity_mask & ~SCE_KERNEL_CPU_MASK_ALL) {
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_CPU_AFFINITY);
     }
     if (init_priority == SCE_KERNEL_CURRENT_THREAD_PRIORITY) {

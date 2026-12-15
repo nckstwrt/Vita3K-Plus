@@ -17,6 +17,9 @@
 
 #include <module/module.h>
 
+#include <kernel/state.h>
+
 EXPORT(int, sceKernelGetCpuId) {
-    return UNIMPLEMENTED();
+    const ThreadState *const thread = g_tls_guest_thread;
+    return thread ? first_core(thread->affinity_mask) : 0;
 }
