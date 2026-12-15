@@ -85,6 +85,20 @@ constexpr GuestCodeFix fixes[] = {
         "5F F0 FF 30 02 E0 00 BF 00 BF 06 98", // fail: movs.w r0,#-1; b epilogue; nop; nop; done: ldr r0,[sp,#0x18]
         0x35,
     },
+    // This is for Uncharted: Golden Abyss (the main executable is named Uncharted_PSP2_Final_Relea).
+    // The same code is present in v1.00 and v1.03 at different offsets.
+    // BSGfx::cGLE queues each frame's draw commands in fixed 512-entry buffers: a shared array of 0x80-byte
+    // command records and one 512-pointer array per render target. In Chapter 15 more than 512 commands can
+    // be queued before the frame is flushed. From command 513 the record writes overflow into the pointer
+    // arrays and overwrite the next queue slot with matrix float data, which is then read as a pointer when
+    // the command is committed (crash at [r1+0x34]). Grow the record buffer capacity and allocation to 2048
+    // entries: mov.w r0,#0x200 -> #0x800 and mov.w r0,#0x10000 -> #0x40000.
+    {
+        "Uncharted_PSP2_Final_Relea",
+        "Chapter 15 no longer overflows the per-frame graphics command queue",
+        "5F F4 00 70 70 60 42 F2 10 70 B0 60 00 24 A2 46 5F F4 80 30", // mov.w r0,#0x200; str r0,[r6,#4]; movw r0,#0x2710; str r0,[r6,#8]; movs r4,#0; mov r10,r4; mov.w r0,#0x10000
+        "4F F4 00 60 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 4F F4 80 20", // mov.w r0,#0x800; ...; mov.w r0,#0x40000
+    },
 };
 // clang-format on
 
