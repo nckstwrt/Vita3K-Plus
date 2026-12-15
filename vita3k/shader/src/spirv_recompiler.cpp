@@ -91,6 +91,9 @@ struct StructDeclContext {
     void clear() { *this = {}; }
 };
 
+// location of v_TexCoord0
+constexpr int TEXCOORD_BASE_LOCATION = 4;
+
 // TODO do we need this? This is made to avoid spir-v validation error regarding interface variables
 struct VarToReg {
     spv::Id var;
@@ -597,7 +600,9 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
                     pa_iter_var = b.createOp(spv::OpVectorShuffle, v4, { { true, guest_xy }, { true, pa_iter_var }, { false, 0 }, { false, 1 }, { false, 4 }, { false, 5 } });
                 }
             } else {
-                spv::Decoration precision = (get_data_type_size(pa_dtype) < 4 && !features.force_full_precision) ? spv::DecorationRelaxedPrecision : spv::NoPrecision;
+                // a texture coordinate gets its precision after the translation
+                const bool is_texcoord = input_id <= 0x9000;
+                spv::Decoration precision = (get_data_type_size(pa_dtype) < 4 && !is_texcoord && !features.force_full_precision) ? spv::DecorationRelaxedPrecision : spv::NoPrecision;
                 pa_iter_var = b.createVariable(precision, spv::StorageClassInput, pa_iter_type, pa_name.c_str());
                 b.addDecoration(pa_iter_var, spv::DecorationLocation, pa_loc);
 
@@ -863,8 +868,6 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
         }
     }
 
-    static constexpr std::uint32_t TEXCOORD_BASE_LOCATION = 4;
-
     for (auto &query_info : tex_query_infos) {
         if (coords[query_info.coord_index].first == spv::NoResult) {
             // Create an 'in' variable
@@ -891,6 +894,8 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
         }
 
         query_info.coord = coords[query_info.coord_index];
+        if (query_info.coord_index < 10)
+            utils.coord_inputs.set(TEXCOORD_BASE_LOCATION + query_info.coord_index);
     }
 
     if (features.use_mask_bit) {
@@ -1451,6 +1456,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 
     spv_params.render_info_id = translation_state.render_info_id;
 
+    const bool keep_constant_blocks = features.read_indexed_constants_from_buffer && spv_params.upscaled_table == 0;
+    const uint32_t stored_buffers = usse::get_written_uniform_buffers(program);
     for (const auto &buffer : program_input.uniform_buffers) {
         // a block starting past the SA bank has no registers to fill
         if (buffer.index >= SCE_GXM_REAL_MAX_UNIFORM_BUFFER || buffer.reg_start_offset >= REG_SA_COUNT)
@@ -1466,6 +1473,11 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
                     .type = DataType::F32,
                 };
                 usse::utils::buffer_address_access(b, spv_params, utils, features, dest, 0, b.makeIntConstant(0), sizeof(uint32_t), copy_size, host_idx);
+                if (keep_constant_blocks && !(stored_buffers & (1u << host_idx))) {
+                    spv_params.constant_blocks.push_back({ static_cast<int>(buffer.reg_start_offset), static_cast<int>(copy_size), host_idx });
+                    for (uint32_t i = 0; i < copy_size; i++)
+                        utils.written_constants.reset(buffer.reg_start_offset + i);
+                }
             } else {
                 const auto spv_buffer = utils::create_access_chain(b, spv::StorageClassStorageBuffer, spv_params.buffer_container,
                     { b.makeIntConstant(spv_params.buffers.at(host_idx).index_in_container) });
@@ -2592,20 +2604,14 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
         for (auto &var_to_reg : translation_state.var_to_regs) {
             spv::Id source = var_to_reg.var;
             if (program.is_fragment() && iterator_mask_u != spv::NoResult && var_to_reg.location >= 0 && var_to_reg.location < 24) {
-                const spv::Id u32 = b.makeUintType(32);
-                const spv::Id f32 = b.makeFloatType(32);
-                const spv::Id v4 = b.makeVectorType(f32, 4);
-                const spv::Id bool_t = b.makeBoolType();
-                const spv::Id loaded = b.createLoad(var_to_reg.var, spv::NoPrecision);
-                const spv::Id bit = b.createBinOp(spv::OpBitwiseAnd, u32, iterator_mask_u, b.makeUintConstant(1u << var_to_reg.location));
-                const spv::Id written = b.createBinOp(spv::OpINotEqual, bool_t, bit, b.makeUintConstant(0));
-                const spv::Id written_v4 = b.createCompositeConstruct(b.makeVectorType(bool_t, 4), { written, written, written, written });
-                const spv::Id zero_c = b.makeFloatConstant(0.0f);
-                const spv::Id fallback = b.makeCompositeConstant(v4, { zero_c, zero_c, zero_c, b.makeFloatConstant(1.0f) });
-                source = b.createTriOp(spv::OpSelect, v4, written_v4, loaded, fallback);
+                source = utils::load_iterator(b, iterator_mask_u, var_to_reg.var, var_to_reg.location);
+                if (var_to_reg.location >= TEXCOORD_BASE_LOCATION && var_to_reg.dtype == DataType::F16)
+                    parameters.half_coords.push_back({ static_cast<int>(var_to_reg.offset), static_cast<int>(var_to_reg.size), var_to_reg.location, var_to_reg.var });
             }
             create_input_variable(b, parameters, utils, features, translation_state, "", var_to_reg.pa ? RegisterBank::PRIMATTR : RegisterBank::SECATTR, var_to_reg.offset, spv::NoResult, var_to_reg.size, source, var_to_reg.dtype, var_to_reg.convert_to_float);
         }
+
+        utils.written_inputs.reset();
 
         // Initialize vertex output to 0
         // with one store of the whole array: zeroing it in a loop crashes the stock Adreno shader compiler
@@ -2616,6 +2622,12 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
 
         log_pn_predicates(program, translation_state.hash);
         generate_shader_body(b, parameters, program, features, utils, begin_hook_func, end_hook_func, texture_queries, translation_state.render_info_id, spv_func_main, translation_state.interfaces);
+        if (program.is_fragment() && !features.force_full_precision) {
+            for (const auto &var_to_reg : translation_state.var_to_regs) {
+                if (var_to_reg.location >= TEXCOORD_BASE_LOCATION && get_data_type_size(var_to_reg.dtype) < 4 && !utils.coord_inputs[var_to_reg.location])
+                    b.setPrecision(var_to_reg.var, spv::DecorationRelaxedPrecision);
+            }
+        }
         if (utils.vertex_store_count > utils.vertex_store_capacity)
             LOG_WARN("Vertex shader {} writes memory {} times, more than the {} emulated vertex stores can carry: the extra writes are not supported and get lost", shader_hash, utils.vertex_store_count, utils.vertex_store_capacity);
         else if (utils.vertex_store_in_loop)

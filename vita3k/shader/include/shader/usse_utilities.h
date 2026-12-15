@@ -21,6 +21,9 @@
 #include <shader/usse_translator_types.h>
 #include <shader/usse_types.h>
 
+#include <array>
+#include <bitset>
+
 struct FeatureState;
 
 namespace shader::usse::utils {
@@ -40,6 +43,16 @@ struct SpirvUtilFunctions {
     // this is technically not a function but is the best place to put it
     // buffer_address_vec[0] is for a packed float[] array
     spv::Id buffer_address_vec[5][2] = {};
+
+    // sa registers that do not come from constant_blocks
+    std::bitset<128> written_constants;
+    // indexed_constants[i] loads i constants starting at a computed register
+    std::array<spv::Function *, 5> indexed_constants = {};
+
+    // pa registers the program has written
+    std::bitset<256> written_inputs;
+    // locations of the inputs textures are read with
+    std::bitset<32> coord_inputs;
 
     spv::Id vertex_stores = spv::NoResult;
     int vertex_store_capacity = 0;
@@ -74,6 +87,8 @@ void kill_pixel(spv::Builder &b, const SpirvUtilFunctions &utils, const char *na
 spv::Id finalize(spv::Builder &b, spv::Id first, spv::Id second, const Swizzle4 swizz, spv::Id offset, const Imm4 dest_mask);
 spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand op, const Imm4 dest_mask, int shift_offset);
 void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand dest, spv::Id source, std::uint8_t dest_mask, int off, bool raw_move = false, bool raw_move_keeps_declared = false, bool raw_f16_lanes = false);
+
+spv::Id load_iterator(spv::Builder &b, spv::Id written_mask, spv::Id input, int location);
 
 spv::Id unpack(spv::Builder &b, SpirvUtilFunctions &utils, const FeatureState &features, spv::Id target, const DataType type, Swizzle4 swizz, const Imm4 dest_mask,
     const int offset);

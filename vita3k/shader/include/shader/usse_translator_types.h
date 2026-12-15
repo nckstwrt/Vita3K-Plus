@@ -107,6 +107,23 @@ struct SpirvShaderParameters {
     // number of entries in the buffer_addresses[] uniform array
     int buffer_count = 0;
 
+    // sa registers filled from a uniform buffer
+    struct ConstantBlock {
+        int first;
+        int count;
+        int buffer;
+    };
+    std::vector<ConstantBlock> constant_blocks;
+
+    // pa registers filled with a texture coordinate as halves
+    struct HalfCoord {
+        int reg;
+        int comps;
+        int location;
+        spv::Id input;
+    };
+    std::vector<HalfCoord> half_coords;
+
     // first entry about upscaled copies in buffer_addresses[] (0 = none)
     int upscaled_table = 0;
 

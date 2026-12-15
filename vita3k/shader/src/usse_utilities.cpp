@@ -1206,6 +1206,76 @@ static spv::Id load_tile_pixel_register(spv::Builder &b, const SpirvShaderParame
     return b.createCompositeConstruct(b.makeVectorType(comp_type, static_cast<int>(comps.size())), comps);
 }
 
+static spv::Function *make_indexed_constants_func(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const int count) {
+    const spv::Id i32 = b.makeIntType(32);
+    const spv::Id u32 = b.makeUintType(32);
+    const spv::Id f32 = b.makeFloatType(32);
+    const spv::Id uvec2 = b.makeVectorType(u32, 2);
+    const spv::Id bool_type = b.makeBoolType();
+    const spv::Id zero = b.makeIntConstant(0);
+    const spv::Id result_type = make_vector_or_scalar_type(b, f32, count);
+
+    spv::Block *func_block;
+    spv::Block *last_build_point = b.getBuildPoint();
+    spv::Function *func = b.makeFunctionEntry(spv::NoPrecision, result_type, "indexed_constants", spv::LinkageTypeMax, { i32 }, {}, &func_block);
+    b.setupFunctionDebugInfo(func, "indexed_constants", { i32 }, { "first" });
+
+    const auto find = [&](const spv::Id first, const int words) {
+        spv::Id found = b.makeBoolConstant(false);
+        spv::Id address = load_buffer_table(b, params, b.makeIntConstant(params.constant_blocks.front().buffer));
+        for (const auto &block : params.constant_blocks) {
+            const int end = block.first + block.count;
+            spv::Id in_block = b.makeBoolConstant(false);
+            for (int begin = block.first, next; begin < end; begin = next + 1) {
+                for (next = begin; next < end && !utils.written_constants[next];)
+                    next++;
+                if (next - begin < words)
+                    continue;
+                const spv::Id above = b.createBinOp(spv::OpSGreaterThanEqual, bool_type, first, b.makeIntConstant(begin));
+                const spv::Id below = b.createBinOp(spv::OpSLessThanEqual, bool_type, first, b.makeIntConstant(next - words));
+                in_block = b.createBinOp(spv::OpLogicalOr, bool_type, in_block, b.createBinOp(spv::OpLogicalAnd, bool_type, above, below));
+            }
+            const spv::Id offset = b.createBinOp(spv::OpIMul, i32, b.createBinOp(spv::OpISub, i32, first, b.makeIntConstant(block.first)), b.makeIntConstant(4));
+            const spv::Id at = add_uvec2_int(b, load_buffer_table(b, params, b.makeIntConstant(block.buffer)), offset);
+            address = b.createTriOp(spv::OpSelect, uvec2, b.createCompositeConstruct(b.makeVectorType(bool_type, 2), { in_block, in_block }), at, address);
+            found = b.createBinOp(spv::OpLogicalOr, bool_type, found, in_block);
+        }
+        return std::make_pair(found, address);
+    };
+    const auto read = [&](const spv::Id address, const int words) {
+        const spv::Id aligned_low_bits = b.createBinOp(spv::OpBitwiseAnd, u32, b.createCompositeExtract(address, u32, 0), b.makeUintConstant(~0b11u));
+        const spv::Id pointer = b.createUnaryOp(spv::OpBitcast, make_or_get_buffer_ptr(b, utils, words), b.createCompositeInsert(aligned_low_bits, address, uvec2, 0));
+        return b.createLoad(create_access_chain(b, spv::StorageClassPhysicalStorageBuffer, pointer, { zero, zero }), spv::NoPrecision, spv::MemoryAccessAlignedMask, spv::ScopeMax, 4);
+    };
+
+    const spv::Id first = func->getParamId(0);
+    const spv::Id result = b.createVariable(spv::NoPrecision, spv::StorageClassFunction, result_type, "result");
+    const auto [all_found, address] = find(first, count);
+    spv::Builder::If in_buffer(all_found, spv::SelectionControlMaskNone, b);
+    b.createStore(read(address, count), result);
+    in_buffer.makeBeginElse();
+    std::vector<spv::Id> words;
+    for (int i = 0; i < count; i++) {
+        const spv::Id reg = b.createBinOp(spv::OpIAdd, i32, first, b.makeIntConstant(i));
+        const auto [word_found, word_address] = find(reg, 1);
+        spv::Id word = b.createTriOp(spv::OpSelect, f32, word_found, read(word_address, 1), b.makeFloatConstant(0.0f));
+        for (int written = 0; written < static_cast<int>(utils.written_constants.size()); written++) {
+            if (!utils.written_constants[written])
+                continue;
+            const spv::Id vec = b.createLoad(create_access_chain(b, spv::StorageClassPrivate, params.uniforms, { b.makeIntConstant(written / 4) }), spv::NoPrecision);
+            const spv::Id is_it = b.createBinOp(spv::OpIEqual, bool_type, reg, b.makeIntConstant(written));
+            word = b.createTriOp(spv::OpSelect, f32, is_it, b.createCompositeExtract(vec, f32, written % 4), word);
+        }
+        words.push_back(word);
+    }
+    b.createStore(count == 1 ? words[0] : b.createCompositeConstruct(result_type, words), result);
+    in_buffer.makeEndIf();
+    b.makeReturn(false, b.createLoad(result, spv::NoPrecision));
+
+    b.setBuildPoint(last_build_point);
+    return func;
+}
+
 spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand op, const Imm4 dest_mask, int shift_offset) {
     spv::Id type_f32 = b.makeFloatType(32);
 
@@ -1591,12 +1661,19 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
     first_pass_operands.push_back(idx_in_arr_1);
     second_pass_operands.push_back(idx_in_arr_2);
 
-    // Do an access chain
-    first_pass = b.createOp(spv::OpAccessChain, comp_type, first_pass_operands);
-    connected_friend = b.createOp(spv::OpAccessChain, comp_type, second_pass_operands);
+    if (op.bank == RegisterBank::SECATTR && !b.isConstant(finalize_offset) && !params.constant_blocks.empty()) {
+        spv::Function *&indexed_constants = utils.indexed_constants[last_word_offset + 1];
+        if (!indexed_constants)
+            indexed_constants = make_indexed_constants_func(b, params, utils, last_word_offset + 1);
+        const spv::Id words = b.createFunctionCall(indexed_constants, { finalize_offset });
+        first_pass = finalize(b, words, words, extract_swizz, b.makeIntConstant(0), extract_mask);
+    } else {
+        first_pass = b.createOp(spv::OpAccessChain, comp_type, first_pass_operands);
+        connected_friend = b.createOp(spv::OpAccessChain, comp_type, second_pass_operands);
 
-    first_pass = finalize(b, b.createLoad(first_pass, spv::NoPrecision), b.createLoad(connected_friend, spv::NoPrecision), extract_swizz,
-        finalize_offset, extract_mask);
+        first_pass = finalize(b, b.createLoad(first_pass, spv::NoPrecision), b.createLoad(connected_friend, spv::NoPrecision), extract_swizz,
+            finalize_offset, extract_mask);
+    }
 
     if (first_pass == spv::NoResult) {
         return first_pass;
@@ -1648,6 +1725,20 @@ spv::Id unpack(spv::Builder &b, SpirvUtilFunctions &utils, const FeatureState &f
         swizz, b.makeIntConstant(offset), dest_mask);
 }
 
+spv::Id load_iterator(spv::Builder &b, const spv::Id written_mask, const spv::Id input, const int location) {
+    const spv::Id u32 = b.makeUintType(32);
+    const spv::Id f32 = b.makeFloatType(32);
+    const spv::Id v4 = b.makeVectorType(f32, 4);
+    const spv::Id bool_t = b.makeBoolType();
+    const spv::Id loaded = b.createLoad(input, spv::NoPrecision);
+    const spv::Id bit = b.createBinOp(spv::OpBitwiseAnd, u32, written_mask, b.makeUintConstant(1u << location));
+    const spv::Id written = b.createBinOp(spv::OpINotEqual, bool_t, bit, b.makeUintConstant(0));
+    const spv::Id written_v4 = b.createCompositeConstruct(b.makeVectorType(bool_t, 4), { written, written, written, written });
+    const spv::Id zero_c = b.makeFloatConstant(0.0f);
+    const spv::Id fallback = b.makeCompositeConstant(v4, { zero_c, zero_c, zero_c, b.makeFloatConstant(1.0f) });
+    return b.createTriOp(spv::OpSelect, v4, written_v4, loaded, fallback);
+}
+
 void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand dest,
     spv::Id source, std::uint8_t dest_mask, int off, bool raw_move, bool raw_move_keeps_declared, bool raw_f16_lanes) {
     if (source == spv::NoResult) {
@@ -1661,6 +1752,21 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
 
     if (raw_f16_lanes)
         dest.type = DataType::UINT16;
+
+    if (dest.bank == RegisterBank::SECATTR || dest.bank == RegisterBank::PRIMATTR) {
+        for (int i = 0; i < 4; i++) {
+            const size_t reg = dest.num + off + i / get_packed_component_count(dest.type);
+            if (!(dest_mask & (1 << i)))
+                continue;
+            if (dest.bank == RegisterBank::PRIMATTR) {
+                if (reg < utils.written_inputs.size())
+                    utils.written_inputs.set(reg);
+            } else if (reg < utils.written_constants.size() && !utils.written_constants[reg]) {
+                utils.written_constants.set(reg);
+                utils.indexed_constants.fill(nullptr); // made before this register was written
+            }
+        }
+    }
 
     // Check for INDEX bank. INDEX bank are optimized to store an integer
     if (dest.bank == RegisterBank::INDEX || dest.bank == RegisterBank::PREDICATE) {

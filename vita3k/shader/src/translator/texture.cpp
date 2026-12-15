@@ -372,6 +372,26 @@ void shader::usse::USSETranslatorVisitor::do_texture_queries(const NonDependentT
     }
 }
 
+static spv::Id load_unchanged_coord(spv::Builder &b, const SpirvShaderParameters &params, utils::SpirvUtilFunctions &utils, const Operand &op, const int comps) {
+    if (op.bank != RegisterBank::PRIMATTR || op.type != DataType::F16 || utils.loop_depth > 0)
+        return spv::NoResult;
+
+    for (const auto &half : params.half_coords) {
+        if (half.reg != op.num || half.comps < comps || utils.written_inputs[half.reg] || (comps > 2 && utils.written_inputs[half.reg + 1]))
+            continue;
+
+        const spv::Id mask = utils::create_access_chain(b, spv::StorageClassUniform, params.render_info_id, { b.makeIntConstant(FRAG_UNIFORM_iterator_written_mask) });
+        const spv::Id mask_u = b.createUnaryOp(spv::OpConvertFToU, b.makeUintType(32), b.createLoad(mask, spv::NoPrecision));
+        const spv::Id coord = utils::load_iterator(b, mask_u, half.input, half.location);
+        std::vector<spv::IdImmediate> operands{ { true, coord }, { true, coord } };
+        for (int i = 0; i < comps; i++)
+            operands.push_back({ false, static_cast<unsigned>(i) });
+        utils.coord_inputs.set(half.location);
+        return b.createOp(spv::OpVectorShuffle, b.makeVectorType(b.makeFloatType(32), comps), operands);
+    }
+    return spv::NoResult;
+}
+
 bool USSETranslatorVisitor::smp(
     ExtPredicate pred,
     Imm1 skipinv,
@@ -491,7 +511,9 @@ bool USSETranslatorVisitor::smp(
 
     // Generate simple stuff
     // Load the coord
-    spv::Id coords = load(inst.opr.src0, coord_mask);
+    spv::Id coords = dim > 1 ? load_unchanged_coord(m_b, m_spirv_params, m_util_funcs, inst.opr.src0, dim) : spv::NoResult;
+    if (coords == spv::NoResult)
+        coords = load(inst.opr.src0, coord_mask);
 
     if (coords == spv::NoResult) {
         LOG_ERROR("Coord not loaded");
