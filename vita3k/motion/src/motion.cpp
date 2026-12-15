@@ -64,6 +64,9 @@ static void detect_device_motion_support(MotionState &state) {
     SDL_free(sensors_id);
 
     state.has_device_motion_support = ((state.device_accel_id != 0) && (state.device_gyro_id != 0));
+#ifdef __ANDROID__
+    state.has_device_gravity_only = ((state.device_accel_id != 0) && (state.device_gyro_id == 0));
+#endif
 }
 
 static std::string device_rotation_to_string(DeviceRotation rotation) {
@@ -84,6 +87,7 @@ static std::string device_rotation_to_string(DeviceRotation rotation) {
 void MotionState::init() {
     reset_runtime();
     has_device_motion_support = false;
+    has_device_gravity_only = false;
     device_accel_id = 0;
     device_gyro_id = 0;
 }
@@ -91,6 +95,7 @@ void MotionState::init() {
 void MotionState::clear_device_motion_support() {
     stop_sensor_sampling();
     has_device_motion_support = false;
+    has_device_gravity_only = false;
     device_accel_id = 0;
     device_gyro_id = 0;
 }
@@ -101,6 +106,8 @@ void MotionState::refresh_device_motion_support() {
 
     if (has_device_motion_support)
         LOG_INFO("Device has a built-in accelerometer and gyroscope (native display rotation: {}).", device_rotation_to_string(device_native_rotation));
+    else if (has_device_gravity_only)
+        LOG_INFO("Device has an accelerometer but no gyroscope, tilting is worked out from gravity (native display rotation: {}).", device_rotation_to_string(device_native_rotation));
 }
 
 void MotionState::stop_sensor_sampling() {
@@ -111,7 +118,7 @@ void MotionState::stop_sensor_sampling() {
 
 void MotionState::start_sensor_sampling() {
     is_sampling = true;
-    if (!has_device_motion_support)
+    if (!has_device_motion_support && !has_device_gravity_only)
         return;
 
     const auto open_sensor = [](SDL_SensorPtr &sensor, uint32_t sensor_id, const char *name) {
@@ -130,6 +137,11 @@ void MotionState::start_sensor_sampling() {
         return true;
     };
 
+    if (has_device_gravity_only) {
+        has_device_gravity_only = open_sensor(device_accel, device_accel_id, "accelerometer");
+        return;
+    }
+
     if (!open_sensor(device_accel, device_accel_id, "accelerometer") || !open_sensor(device_gyro, device_gyro_id, "gyroscope"))
         clear_device_motion_support();
 }
@@ -137,6 +149,7 @@ void MotionState::start_sensor_sampling() {
 void MotionState::reset_runtime() {
     stop_sensor_sampling();
     synthetic_tilt = false;
+    synthetic_pose = { {}, 1.0f };
     synthetic_rotation = {};
     synthetic_rotation_rate = {};
     synthetic_turn = 0.0f;
@@ -144,6 +157,10 @@ void MotionState::reset_runtime() {
     synthetic_gyro = {};
     synthetic_yaw = 0.0f;
     synthetic_timestamp = 0;
+    gravity_sample = {};
+    gravity = {};
+    gravity_rate = {};
+    gravity_timestamp = 0;
     motion_data.ResetQuaternion();
     motion_data.ResetRotations();
     last_counter = 0;
@@ -165,7 +182,15 @@ static Util::Quaternion<SceFloat> pose_quaternion(const Util::Vec3f &rotation, c
 }
 
 static Util::Quaternion<SceFloat> synthetic_orientation(const MotionState &state) {
-    return Util::MakeQuaternion({ 0.0f, 0.0f, 1.0f }, state.synthetic_yaw) * pose_quaternion(state.synthetic_rotation, state.synthetic_turn);
+    return Util::MakeQuaternion({ 0.0f, 0.0f, 1.0f }, state.synthetic_yaw) * state.synthetic_pose;
+}
+
+static Util::Vec3f rotation_rate(const Util::Quaternion<SceFloat> &previous, const Util::Quaternion<SceFloat> &current, const float dt) {
+    auto step = previous.Inverse() * current;
+    if (step.w < 0.0f)
+        step = { -step.xyz, -step.w };
+    const float half_sine = step.xyz.Length();
+    return half_sine > 0.0f ? step.xyz * (2.0f * std::atan2(half_sine, step.w) / half_sine / dt) : Util::Vec3f{};
 }
 
 SceFVector3 get_acceleration(const MotionState &state) {
@@ -245,12 +270,13 @@ static void handle_motion_event(EmuEnvState &emuenv, int32_t sensor_type, const 
     if (!emuenv.motion.is_sampling)
         return;
 
-    if (!emuenv.ctrl.has_motion_support && !emuenv.motion.has_device_motion_support)
+    const auto from_gamepad = sensor.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE;
+    const bool gravity_only = !from_gamepad && emuenv.motion.has_device_gravity_only;
+    if (!emuenv.ctrl.has_motion_support && !emuenv.motion.has_device_motion_support && !gravity_only)
         return;
 
     const auto get_processed_sensor_data = [&]() {
         Util::Vec3f data = { sensor.data[0], sensor.data[1], sensor.data[2] };
-        const auto from_gamepad = sensor.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE;
         if (!from_gamepad) {
             switch (emuenv.motion.device_native_rotation) {
             case ROTATION_90: // portrait -> landscape left
@@ -280,6 +306,11 @@ static void handle_motion_event(EmuEnvState &emuenv, int32_t sensor_type, const 
 
     if (sensor_type == SDL_SENSOR_ACCEL) {
         sensor_data /= -SDL_STANDARD_GRAVITY;
+        if (gravity_only) {
+            const std::lock_guard<std::mutex> guard(emuenv.motion.mutex);
+            emuenv.motion.gravity_sample = sensor_data;
+            return;
+        }
         emuenv.motion.motion_data.SetAcceleration(sensor_data);
         emuenv.motion.last_updated_accel_timestamp = sensor_timestamp;
     } else if (sensor_type == SDL_SENSOR_GYRO) {
@@ -300,6 +331,8 @@ void handle_motion_event(EmuEnvState &emuenv, int32_t sensor_type, const SDL_Gam
 void set_touch_tilt(MotionState &state, const CtrlState &ctrl_state, const bool active, const float x, const float y) {
     if (!state.is_sampling)
         return;
+
+    state.gravity_timestamp = 0;
 
     if (ctrl_state.has_motion_support || state.has_device_motion_support) {
         if (state.synthetic_tilt) {
@@ -368,13 +401,77 @@ void set_touch_tilt(MotionState &state, const CtrlState &ctrl_state, const bool 
     state.synthetic_turn_rate = next_turn_rate;
     const auto current = pose_quaternion(state.synthetic_rotation, state.synthetic_turn);
 
-    auto step = previous.Inverse() * current;
-    if (step.w < 0.0f)
-        step = { -step.xyz, -step.w };
-    const float half_sine = step.xyz.Length();
-    state.synthetic_gyro = half_sine > 0.0f ? step.xyz * (2.0f * std::atan2(half_sine, step.w) / half_sine / dt) : Util::Vec3f{};
+    state.synthetic_pose = current;
+    state.synthetic_gyro = rotation_rate(previous, current, dt);
 
     state.motion_data.SetAcceleration(Util::QuaternionRotate(current.Inverse(), Util::Vec3f{ 0.0f, 0.0f, -1.0f }));
+    state.last_updated_accel_timestamp = now;
+}
+
+void set_gravity_tilt(MotionState &state) {
+    if (!state.is_sampling)
+        return;
+
+    constexpr float response = 20.0f;
+    const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+
+    const std::lock_guard<std::mutex> guard(state.mutex);
+    const float strength = state.gravity_sample.Length();
+    const bool first = (state.gravity_timestamp == 0) || (now - state.gravity_timestamp > 250000);
+    if (first) {
+        if (std::abs(strength - 1.0f) > 0.5f)
+            return;
+        state.gravity = state.gravity_sample / strength;
+        state.gravity_rate = {};
+        state.synthetic_pose = { {}, 1.0f };
+    }
+    const float dt = first ? 1.0f / 60.0f : std::clamp(static_cast<float>(now - state.gravity_timestamp) / 1000000.0f, 0.001f, 0.1f);
+    state.gravity_timestamp = now;
+
+    // a reading far from 1 g or from the last direction is the device being shaken
+    const Util::Vec3f reading = strength > 0.5f ? state.gravity_sample / strength : state.gravity;
+    const float trust = std::clamp(2.0f - 4.0f * std::abs(strength - 1.0f), 0.0f, 1.0f) * std::max(Util::Dot(reading, state.gravity), 0.1f);
+    const Util::Vec3f target = Util::Lerp(state.gravity, reading, std::min(trust, 1.0f));
+    const Util::Vec3f error = state.gravity - target;
+    const Util::Vec3f slope = state.gravity_rate + error * response;
+    const float decay = std::exp(-response * dt);
+    state.gravity = target + (error + slope * dt) * decay;
+    state.gravity_rate = (state.gravity_rate - slope * (response * dt)) * decay;
+
+    // the smallest rotation that puts down where gravity is
+    const auto previous = state.synthetic_pose;
+    const Util::Vec3f old_down = Util::QuaternionRotate(previous.Inverse(), Util::Vec3f{ 0.0f, 0.0f, -1.0f });
+    const float length = state.gravity.Length();
+    const Util::Vec3f down = length > 0.1f ? state.gravity / length : old_down;
+    Util::Quaternion<SceFloat> step{ Util::Cross(down, old_down), 1.0f + Util::Dot(down, old_down) };
+    if (step.w < 1e-4f)
+        step = { { 1.0f, 0.0f, 0.0f }, 0.0f };
+    auto pose = previous * step.Normalized();
+
+    // gravity does not show the heading - the screen of a raised device is taken to keep facing the player, a flat one only tilts
+    const Util::Vec3f screen = Util::QuaternionRotate(pose, Util::Vec3f{ 0.0f, 0.0f, 1.0f });
+    const float facing = std::atan2(-screen.x, -screen.y);
+    const float twist = -2.0f * std::atan2(pose.w < 0.0f ? -pose.xyz.z : pose.xyz.z, std::abs(pose.w));
+    const float lean = std::sqrt(down.x * down.x + down.y * down.y);
+    const float raised = std::clamp(((lean - down.y) / 2.0f - 0.2f) / 0.3f, 0.0f, 1.0f);
+    const float flat = down.z < 0.0f ? std::clamp(1.0f - lean / 0.35f, 0.0f, 1.0f) : 0.0f;
+    float heading = facing * raised * raised * raised + twist * flat * 0.1f;
+    if (first)
+        heading = raised > 0.0f ? facing : 0.0f;
+    else
+        heading = std::clamp(heading, -2.0f * std::numbers::pi_v<float> * dt, 2.0f * std::numbers::pi_v<float> * dt);
+    pose = (Util::MakeQuaternion({ 0.0f, 0.0f, 1.0f }, heading) * pose).Normalized();
+
+    if (first) {
+        constexpr float degrees = 180.0f / std::numbers::pi_v<float>;
+        LOG_INFO("Tilting from gravity starts: device raised by {:.0f} degrees, turned by {:.0f} (display rotation: {}).",
+            std::atan2(lean, -down.z) * degrees, std::atan2(-down.x, -down.y) * degrees, device_rotation_to_string(state.device_native_rotation));
+    }
+
+    state.synthetic_gyro = first ? Util::Vec3f{} : rotation_rate(previous, pose, dt);
+    state.synthetic_pose = pose;
+    state.synthetic_tilt = true;
+    state.motion_data.SetAcceleration(state.gravity_sample);
     state.last_updated_accel_timestamp = now;
 }
 

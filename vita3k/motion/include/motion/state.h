@@ -53,8 +53,10 @@ struct MotionState {
     uint64_t last_updated_accel_timestamp = 0;
 
     bool has_device_motion_support = false;
+    bool has_device_gravity_only = false; // an accelerometer without a gyroscope
     bool is_sampling = false;
     bool synthetic_tilt = false;
+    Util::Quaternion<SceFloat> synthetic_pose{ {}, 1.0f };
     Util::Vec3f synthetic_rotation;
     Util::Vec3f synthetic_rotation_rate;
     float synthetic_turn = 0.0f;
@@ -62,6 +64,10 @@ struct MotionState {
     Util::Vec3f synthetic_gyro;
     float synthetic_yaw = 0.0f;
     uint64_t synthetic_timestamp = 0;
+    Util::Vec3f gravity_sample;
+    Util::Vec3f gravity;
+    Util::Vec3f gravity_rate;
+    uint64_t gravity_timestamp = 0;
 
     void init();
     void clear_device_motion_support();
