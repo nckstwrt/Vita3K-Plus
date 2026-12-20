@@ -22,7 +22,7 @@ https://github.com/nckstwrt/Vita3K-Plus/releases
 ## Enhancements
 
 # v1.5 - Not yet released
-- **Killzone** - PIpeline stutters reduced significantly on high-end devices
+- **Killzone** - Pipeline stutters reduced significantly on high-end devices
 - **Gravity Rush** - Graphics fixes
 - **Ninja Gaiden Sigma** - Fix for Rachel's hair not rendering
 - **Gran Turismo 3 - Homebrew** - Fixed graphics rendering
