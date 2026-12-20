@@ -38,8 +38,12 @@ https://github.com/nckstwrt/Vita3K-Plus/releases
 - **Shin Gundam Musou** - Fix for planet rendering
 - **Gundam Seed** - Black rendering effect fix
 - **Deus Ex: The Fall** - Trigger and graphics fixes
+- **Need For Speed: Most Wanted** - Fix fences not being transparent
+- **RESOGUN** - Graphics fixes
+- **Minecraft** - Fixed flowers and some textures having slight corruption
 - **Installing** - Will now tell you if the install failed or if you ran out of disk space when installing
 - **Simplification** - Remove Disabled Memory Mapping, Standard Rendering Accuracy and Disabling of Surface Sync
+- **Ports** - Lots of fixes to better support all the new ports coming out for the Vita
 - **Ally X** - Crash fix for this device
 
 # v1.4 - Released 6th November 2026
