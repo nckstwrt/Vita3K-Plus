@@ -3056,8 +3056,7 @@ EXPORT(int, sceGxmFinish, SceGxmContext *context) {
 EXPORT(SceGxmPassType, sceGxmFragmentProgramGetPassType, const SceGxmFragmentProgram *fragmentProgram) {
     TRACY_FUNC(sceGxmFragmentProgramGetPassType, fragmentProgram);
     assert(fragmentProgram);
-    STUBBED("SCE_GXM_PASS_TYPE_OPAQUE");
-    return SceGxmPassType::SCE_GXM_PASS_TYPE_OPAQUE;
+    return fragmentProgram->pass_type;
 }
 
 EXPORT(Ptr<const SceGxmProgram>, sceGxmFragmentProgramGetProgram, const SceGxmFragmentProgram *fragmentProgram) {
@@ -5036,6 +5035,25 @@ static uint32_t libgxm_fragment_program_size(const SceGxmProgram &program, bool 
     return 4 * (((b + 3) & ~3u) + a) + 15 + 4 * (words + 32) + (blended ? 4 : 0);
 }
 
+static SceGxmPassType libgxm_fragment_pass_type(const SceGxmProgram &program, const SceGxmBlendInfo *blend_info) {
+    if (program.is_depth_replace_used())
+        return SCE_GXM_PASS_TYPE_DEPTH_REPLACE;
+    if (program.is_discard_used())
+        return SCE_GXM_PASS_TYPE_DISCARD;
+
+    const auto reads_destination = [](SceGxmBlendFunc func, SceGxmBlendFactor src, SceGxmBlendFactor dst) {
+        return func != SCE_GXM_BLEND_FUNC_NONE && (src > SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA || dst != SCE_GXM_BLEND_FACTOR_ZERO);
+    };
+    bool translucent = program.has_no_color_output();
+    if (program.is_native_color())
+        translucent |= program.is_frag_color_used();
+    else if (blend_info)
+        translucent |= blend_info->colorMask != SCE_GXM_COLOR_MASK_ALL
+            || reads_destination(blend_info->colorFunc, blend_info->colorSrc, blend_info->colorDst)
+            || reads_destination(blend_info->alphaFunc, blend_info->alphaSrc, blend_info->alphaDst);
+    return translucent ? SCE_GXM_PASS_TYPE_TRANSLUCENT : SCE_GXM_PASS_TYPE_OPAQUE;
+}
+
 static bool libgxm_fragment_usse_size(const SceGxmProgram &program, SceGxmOutputRegisterFormat output_format, SceGxmMultisampleMode msaa, const SceGxmBlendInfo *blend_info, bool old_sdk, uint32_t &size, const char *&reason) {
     static constexpr uint8_t FORMAT_TYPE_COUNT[12][2] = { { 9, 0 }, { 7, 4 }, { 8, 4 }, { 5, 2 }, { 6, 2 }, { 1, 4 }, { 1, 2 }, { 0, 2 }, { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
     const uint8_t *const varyings = libgxm_varyings(program);
@@ -5217,6 +5235,7 @@ EXPORT(int, sceGxmShaderPatcherCreateFragmentProgram, SceGxmShaderPatcher *shade
     }
     SceGxmFragmentProgram *const fp = fragmentProgram->get(mem);
     fp->is_maskupdate = false;
+    fp->pass_type = libgxm_fragment_pass_type(fragment_gxp, blendInfo);
     fp->program = programId->program;
     fp->creation_serial = ++shaderPatcher->program_serial;
     if (shaderPatcher->params.fragmentUsseAllocCallback) {
@@ -5284,6 +5303,7 @@ EXPORT(int, sceGxmShaderPatcherCreateMaskUpdateFragmentProgram, SceGxmShaderPatc
     }
     SceGxmFragmentProgram *const fp = fragmentProgram->get(mem);
     fp->is_maskupdate = true;
+    fp->pass_type = SCE_GXM_PASS_TYPE_MASK_UPDATE;
     fp->program = Ptr<const SceGxmProgram>(fragmentProgram->address() + gxp_offset);
     memcpy(const_cast<SceGxmProgram *>(fp->program.get(mem)), mask_gxp, size_mask_gxp);
     fp->creation_serial = ++shaderPatcher->program_serial;

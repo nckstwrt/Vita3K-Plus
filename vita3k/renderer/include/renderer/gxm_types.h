@@ -292,6 +292,7 @@ struct SceGxmFragmentProgram {
     // only necessary with async compilation
     std::atomic<uint32_t> compile_threads_on = 0;
     bool is_maskupdate;
+    SceGxmPassType pass_type = SCE_GXM_PASS_TYPE_OPAQUE;
     std::shared_ptr<renderer::FragmentProgram> renderer_data;
     std::shared_ptr<renderer::ProgramBinding> renderer_binding;
     Address usse_code = 0;
