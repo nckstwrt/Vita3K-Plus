@@ -20,9 +20,11 @@
 #include <gxm/types.h>
 #include <mem/ptr.h>
 #include <renderer/gxm_types.h>
+#include <renderer/vulkan/types.h>
 #include <util/containers.h>
 #include <vkutil/objects.h>
 
+#include <array>
 #include <optional>
 
 struct SwsContext;
@@ -74,6 +76,10 @@ struct CastedTexture {
     uint32_t cropped_width = 0;
     uint32_t cropped_height = 0;
     SceGxmColorBaseFormat format;
+    // the reinterpret compute pass wrote both 32-bit words interleaved per store texel
+    bool interleave_layout = false;
+    // the texture was allocated with storage usage and mutable format for the compute pass
+    bool compute_reinterpret = false;
 };
 
 struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
@@ -97,6 +103,9 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     // R32G32_UINT view of this surface, used as the raw-word input to the
     // typeless reinterpret compute pass. Only created if that path is taken.
     vk::ImageView reinterpret_store_view = nullptr;
+
+    // the game has bound a cast view byte-addressed at a non-zero 32-bit word of this store
+    bool has_phase_view = false;
 
     // only used when upscaling is enabled, to downscale the image first
     std::unique_ptr<vkutil::Image> blit_image;
@@ -154,6 +163,12 @@ struct TextureLookupResult {
     vk::ImageView view;
     vkutil::ImageLayout layout;
     vk::Format format;
+    // the sampled texture is a typeless cast that needs the shader-side UV re-anchor
+    bool is_typeless_cast = false;
+    // the cast view is byte-addressed at the high 32-bit word of each 64-bit store texel
+    bool cast_phase_hi = false;
+    // the store is read through two byte-offset views instead of one interleaved view
+    bool is_cast_phase_view = false;
 };
 
 // result when trying to retrieve a surface from the surface cache
@@ -170,6 +185,7 @@ struct ReinterpretPushConstants {
     uint32_t scaled_store_h;
     uint32_t ratio;
     uint32_t half_index;
+    uint32_t interleave;
 };
 
 class VKSurfaceCache {
@@ -212,14 +228,24 @@ private:
     vk::DescriptorSetLayout reinterpret_desc_layout = nullptr;
     vk::PipelineLayout reinterpret_pipeline_layout = nullptr;
     vk::Pipeline reinterpret_pipeline = nullptr;
-    vk::DescriptorPool reinterpret_desc_pool = nullptr;
-    std::vector<vk::DescriptorSet> reinterpret_desc_sets;
-    uint32_t reinterpret_desc_idx = 0;
+    // Each frame slot owns its descriptor pools and resets them once the slot's
+    // previous command buffers are known to be finished (the frame pool is reset
+    // in new_frame after waiting for the frame fences), so a set is never updated
+    // while an earlier dispatch can still be reading it.
+    struct ReinterpretDescriptorSlot {
+        std::vector<vk::DescriptorPool> pools;
+        std::vector<vk::DescriptorSet> sets;
+        uint32_t next = 0;
+        uint64_t frame_timestamp = 0;
+    };
+    std::array<ReinterpretDescriptorSlot, MAX_FRAMES_RENDERING> reinterpret_desc_slots{};
     // point sampler used to texelFetch the store inside the reinterpret shader
     vk::Sampler reinterpret_sampler = nullptr;
 
     // lazily build the reinterpret compute pipeline (no-op once built)
     void ensure_reinterpret_pipeline();
+    // allocate a descriptor set for this frame's reinterpret dispatch
+    vk::DescriptorSet acquire_reinterpret_descriptor_set();
 
 public:
     // when creating a mutable image, can we pass as an argument
