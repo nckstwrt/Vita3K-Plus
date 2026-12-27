@@ -24,6 +24,7 @@
 #include <cmath>
 #include <numbers>
 
+#include <util/log.h>
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceMotion);
 
@@ -75,6 +76,12 @@ EXPORT(SceBool, sceMotionGetMagnetometerState) {
 
 EXPORT(int, sceMotionGetSensorState, SceMotionSensorState *sensorState, int numRecords) {
     TRACY_FUNC(sceMotionGetSensorState, sensorState, numRecords);
+    static uint32_t diag_calls = 0;
+    if (diag_calls++ % 120 == 0) {
+        const auto g = get_gyroscope(emuenv.motion);
+        LOG_INFO("[GYRODIAG] sceMotionGetSensorState #{} sampling={} disabled={} gyro=({:.3f}, {:.3f}, {:.3f}) ts={}", diag_calls,
+            emuenv.motion.is_sampling, emuenv.cfg.disable_motion, g.x, g.y, g.z, emuenv.motion.last_accel_timestamp);
+    }
     if (!emuenv.motion.is_sampling) {
         return SCE_MOTION_ERROR_NOT_SAMPLING;
     }
@@ -115,6 +122,12 @@ EXPORT(int, sceMotionGetSensorState, SceMotionSensorState *sensorState, int numR
 
 EXPORT(int, sceMotionGetState, SceMotionState *motionState) {
     TRACY_FUNC(sceMotionGetState, motionState);
+    static uint32_t diag_calls = 0;
+    if (diag_calls++ % 120 == 0) {
+        const auto g = get_gyroscope(emuenv.motion);
+        LOG_INFO("[GYRODIAG] sceMotionGetState #{} sampling={} disabled={} gyro=({:.3f}, {:.3f}, {:.3f}) ts={}", diag_calls,
+            emuenv.motion.is_sampling, emuenv.cfg.disable_motion, g.x, g.y, g.z, emuenv.motion.last_accel_timestamp);
+    }
     if (!emuenv.motion.is_sampling) {
         return SCE_MOTION_ERROR_NOT_SAMPLING;
     }

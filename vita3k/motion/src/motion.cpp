@@ -242,6 +242,13 @@ constexpr uint64_t to_microseconds(uint64_t ns) {
 
 template <typename SensorEvent>
 static void handle_motion_event(EmuEnvState &emuenv, int32_t sensor_type, const SensorEvent &sensor) {
+    // [GYRODIAG] temporary: log 1 of every 100 gyro events
+    static uint32_t diag_events = 0;
+    if (sensor_type == SDL_SENSOR_GYRO && diag_events++ % 100 == 0)
+        LOG_INFO("[GYRODIAG] event #{} raw=({:.3f}, {:.3f}, {:.3f}) sampling={} device={} pad={} synthetic={}", diag_events,
+            sensor.data[0], sensor.data[1], sensor.data[2], emuenv.motion.is_sampling,
+            emuenv.motion.has_device_motion_support, emuenv.ctrl.has_motion_support, emuenv.motion.synthetic_tilt);
+
     if (!emuenv.motion.is_sampling)
         return;
 
