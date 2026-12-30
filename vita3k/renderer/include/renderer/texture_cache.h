@@ -74,6 +74,14 @@ struct TextureCacheInfo {
     uint64_t registered_hash = 0;
     uint64_t registered_palette_hash = 0;
     bool content_registered = false;
+    // see TextureCache::content_changed
+    struct Watch {
+        // the hash is right as long as WriteWatch finds nothing written since this moment (0: the memory is not watched)
+        uint64_t since = 0;
+        uint32_t steady_checks = 0;
+        uint32_t checks_needed = 4;
+        uint32_t skipped = 0;
+    } watch;
 };
 
 struct SamplerCacheInfo {
@@ -153,6 +161,7 @@ public:
     void remember_content(TextureCacheInfo &info);
     void forget_content(TextureCacheInfo &info);
     bool content_left_address(const TextureCacheInfo &info, const MemState &mem);
+    bool content_changed(TextureCacheInfo &info, const SceGxmTexture &gxm_texture, MemState &mem);
     void move_entry(TextureCacheInfo &info, const TextureGxmDataRepr &texture_repr, uint32_t texture_size, uint64_t hash);
     void erase_key(const TextureCacheInfo &info);
 

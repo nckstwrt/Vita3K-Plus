@@ -357,6 +357,29 @@ void VKSurfaceCache::refresh_casts_drawn_over(const uint64_t scene_timestamp, co
     }
 }
 
+// the parts of a rectangle of the scene's picture that were drawn since block_clock was at this value
+static std::vector<vk::Rect2D> blocks_drawn_since(const VKContext &context, const uint64_t clock, const vk::Rect2D &rect, uint32_t &blocks_in_rect) {
+    const VKContext::MacrotileReplay &replay = context.macrotile_replay;
+    const int32_t block_width = context.render_target->macroblock_width;
+    const int32_t block_height = context.render_target->macroblock_height;
+    std::vector<vk::Rect2D> drawn;
+    blocks_in_rect = 0;
+    for (int32_t index = 0; index < replay.grid_x * replay.grid_y; index++) {
+        const int32_t block_x = index / replay.grid_y * block_width;
+        const int32_t block_y = index % replay.grid_y * block_height;
+        const int32_t x0 = std::max(block_x, rect.offset.x);
+        const int32_t y0 = std::max(block_y, rect.offset.y);
+        const int32_t x1 = std::min(block_x + block_width, rect.offset.x + static_cast<int32_t>(rect.extent.width));
+        const int32_t y1 = std::min(block_y + block_height, rect.offset.y + static_cast<int32_t>(rect.extent.height));
+        if (x1 <= x0 || y1 <= y0)
+            continue;
+        blocks_in_rect++;
+        if (replay.block_drawn[index] > clock)
+            drawn.push_back({ { x0, y0 }, { static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0) } });
+    }
+    return drawn;
+}
+
 void VKSurfaceCache::reset_current_target_casts() {
     if (!last_written_surface)
         return;
@@ -445,6 +468,11 @@ void VKSurfaceCache::destroy_surface(ColorSurfaceCacheInfo &info) {
         destroy_queue.add_buffer(*info.copy_buffer);
         info.copy_buffer.reset();
     }
+    if (info.cached_copy) {
+        destroy_queue.add_buffer(*info.cached_copy);
+        info.cached_copy.reset();
+    }
+    info.cached_copy_ready = false;
     // sized for this surface so a surface reusing the slot must not scale with it
     if (info.sws_context) {
         sws_freeContext(info.sws_context);
@@ -563,6 +591,8 @@ void VKSurfaceCache::cleanup() {
             info.blit_image->destroy();
         if (info.copy_buffer)
             info.copy_buffer->destroy();
+        if (info.cached_copy)
+            info.cached_copy->destroy();
         if (info.upload_buffer)
             info.upload_buffer->destroy();
         if (info.upscaled_copy)
@@ -1477,10 +1507,14 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
             const vk::Image store_image = pre_scene_image ? pre_scene_image : info.texture.image;
             const vk::Image store_raw_image = pre_scene_raw_image ? pre_scene_raw_image : (info.raw_image ? info.raw_image->image : vk::Image());
             CastedTexture *casted = &info.casted_textures[casted_index];
-            if (casted_is_new)
-                casted->texture.transition_to(cmd_buffer, use_compute_deinterleave ? vkutil::ImageLayout::StorageImage : vkutil::ImageLayout::TransferDst);
-            else
-                casted->texture.transition_to_discard(cmd_buffer, use_compute_deinterleave ? vkutil::ImageLayout::StorageImage : vkutil::ImageLayout::TransferDst);
+            const uint64_t copied_at = std::exchange(casted->copied_at, 0);
+            const auto prepare = [&](const bool keep_content) {
+                const vkutil::ImageLayout layout = use_compute_deinterleave ? vkutil::ImageLayout::StorageImage : vkutil::ImageLayout::TransferDst;
+                if (casted_is_new || keep_content)
+                    casted->texture.transition_to(cmd_buffer, layout);
+                else
+                    casted->texture.transition_to_discard(cmd_buffer, layout);
+            };
 
             if (bytes_per_pixel_requested == bytes_per_pixel_in_store) {
                 const int32_t src_w = static_cast<int32_t>(std::min<uint32_t>(width, info.width - start_x));
@@ -1527,6 +1561,26 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
                     && vk::blockSize(info.raw_image->format) == vk::blockSize(casted->texture.format);
                 const vk::Image cast_src_image = cast_use_raw ? store_raw_image : store_image;
 
+                // of a picture drawn block by block only the blocks drawn since the last copy are copied again
+                std::vector<vk::Rect2D> blocks;
+                const VKContext &context = *static_cast<const VKContext *>(state.context);
+                const VKContext::MacrotileReplay &replay = context.macrotile_replay;
+                if (replay.active && extents_match && &info == last_written_surface) {
+                    const bool is_current = !casted_is_new && copied_at >= replay.begin_clock && casted->copied_from_raw == cast_use_raw;
+                    casted->copied_at = pre_scene_image ? replay.begin_clock : block_clock;
+                    casted->copied_from_raw = cast_use_raw;
+                    uint32_t blocks_read = 0;
+                    if (is_current && !pre_scene_image)
+                        blocks = blocks_drawn_since(context, copied_at, { { static_cast<int32_t>(start_x), static_cast<int32_t>(start_sourced_line) }, { static_cast<uint32_t>(src_w), static_cast<uint32_t>(src_h) } }, blocks_read);
+                    if (is_current && blocks.empty() && (!pre_scene_image || copied_at == replay.begin_clock))
+                        return;
+                    // one large copy is faster than many small ones
+                    if (blocks.size() * 2 > blocks_read)
+                        blocks.clear();
+                }
+                prepare(!blocks.empty());
+                const vk::Offset2D crop_start{ static_cast<int32_t>(start_x), static_cast<int32_t>(start_sourced_line) };
+
                 vk::ImageMemoryBarrier src_barrier{
                     .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderWrite,
                     .dstAccessMask = vk::AccessFlagBits::eTransferRead,
@@ -1540,14 +1594,18 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
                 cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, src_barrier);
 
                 if (bit_copy) {
-                    const vk::ImageCopy copy{
-                        .srcSubresource = vkutil::color_subresource_layer,
-                        .srcOffset = vk::Offset3D{ static_cast<int32_t>(start_x), static_cast<int32_t>(start_sourced_line), 0 },
-                        .dstSubresource = vkutil::color_subresource_layer,
-                        .dstOffset = vk::Offset3D{ 0, 0, 0 },
-                        .extent = vk::Extent3D{ static_cast<uint32_t>(src_w), static_cast<uint32_t>(src_h), 1 }
-                    };
-                    cmd_buffer.copyImage(cast_src_image, vk::ImageLayout::eGeneral, casted->texture.image, vk::ImageLayout::eTransferDstOptimal, copy);
+                    if (blocks.empty())
+                        blocks.push_back({ crop_start, { static_cast<uint32_t>(src_w), static_cast<uint32_t>(src_h) } });
+                    std::vector<vk::ImageCopy> copies;
+                    for (const vk::Rect2D &block : blocks) {
+                        copies.push_back(vk::ImageCopy{
+                            .srcSubresource = vkutil::color_subresource_layer,
+                            .srcOffset = vk::Offset3D{ block.offset.x, block.offset.y, 0 },
+                            .dstSubresource = vkutil::color_subresource_layer,
+                            .dstOffset = vk::Offset3D{ block.offset.x - crop_start.x, block.offset.y - crop_start.y, 0 },
+                            .extent = vk::Extent3D{ block.extent.width, block.extent.height, 1 } });
+                    }
+                    cmd_buffer.copyImage(cast_src_image, vk::ImageLayout::eGeneral, casted->texture.image, vk::ImageLayout::eTransferDstOptimal, copies);
                     LOG_INFO_ONCE("Reinterpreting a surface as a different format of the same size: copying the "
                                   "raw bytes from the {} image (raw_image={}, content_is_blended={})",
                         cast_use_raw ? "RAW" : "float", static_cast<bool>(info.raw_image), info.content_is_blended);
@@ -1559,10 +1617,23 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
                         LOG_WARN_ONCE("Reinterpreting a surface as a different format while rescaling it "
                                       "({}x{} -> {}x{}); the bytes cannot be preserved through the resize",
                             src_w, src_h, dst_w, dst_h);
-                    cmd_buffer.blitImage(store_image, vk::ImageLayout::eGeneral, casted->texture.image, vk::ImageLayout::eTransferDstOptimal, blit, filter);
+                    std::vector<vk::ImageBlit> blits;
+                    for (const vk::Rect2D &block : blocks) {
+                        const int32_t x1 = block.offset.x + static_cast<int32_t>(block.extent.width);
+                        const int32_t y1 = block.offset.y + static_cast<int32_t>(block.extent.height);
+                        blits.push_back(vk::ImageBlit{
+                            .srcSubresource = vkutil::color_subresource_layer,
+                            .srcOffsets = std::array<vk::Offset3D, 2>{ vk::Offset3D{ block.offset.x, block.offset.y, 0 }, vk::Offset3D{ x1, y1, 1 } },
+                            .dstSubresource = vkutil::color_subresource_layer,
+                            .dstOffsets = std::array<vk::Offset3D, 2>{ vk::Offset3D{ block.offset.x - crop_start.x, block.offset.y - crop_start.y, 0 }, vk::Offset3D{ x1 - crop_start.x, y1 - crop_start.y, 1 } } });
+                    }
+                    if (blits.empty())
+                        blits.push_back(blit);
+                    cmd_buffer.blitImage(store_image, vk::ImageLayout::eGeneral, casted->texture.image, vk::ImageLayout::eTransferDstOptimal, blits, filter);
                 }
             } else {
                 LOG_INFO_ONCE("Game is doing typeless copies");
+                prepare(false);
 
                 const uint32_t ratio = bytes_per_pixel_in_store / bytes_per_pixel_requested;
 
@@ -2950,6 +3021,29 @@ bool VKSurfaceCache::has_newer_overlapping_surface(const ColorSurfaceCacheInfo &
     return false;
 }
 
+void use_cached_copy(BufferSyncRequest &request, const ColorSurfaceCacheInfo &surface, const int32_t x0, const int32_t y0, const int32_t x1, const int32_t y1) {
+    const int32_t copied_x1 = surface.post_sync_x0 + static_cast<int32_t>(surface.post_sync_width);
+    const int32_t copied_y1 = surface.post_sync_y0 + static_cast<int32_t>(surface.post_sync_height);
+    if (!surface.cached_copy_ready || x0 < surface.post_sync_x0 || y0 < surface.post_sync_y0 || x1 > copied_x1 || y1 > copied_y1)
+        return;
+    request.cached_in = &surface;
+    request.generation = surface.generation;
+    request.cached_offset = request.location - surface.data.address();
+}
+
+const uint8_t *VKSurfaceCache::cached_copy_rows(const BufferSyncRequest &request, std::unique_lock<std::mutex> &lock) {
+    if (!request.cached_in)
+        return nullptr;
+    lock = std::unique_lock<std::mutex>(post_sync_mutex);
+    if (request.cached_in->generation != request.generation) {
+        lock.unlock();
+        return nullptr;
+    }
+    const vkutil::Buffer &copy = *request.cached_in->cached_copy;
+    state.allocator.invalidateAllocation(copy.allocation, request.cached_offset, request.size);
+    return static_cast<const uint8_t *>(copy.mapped_data) + request.cached_offset;
+}
+
 static BufferSyncRequest mirror_copy_back_request(const VKState &state, const ColorSurfaceCacheInfo &surface) {
     if (!DOUBLE_BUFFER_IMMEDIATE_COPY_BACK || state.mapping_method != MappingMethod::DoubleBuffer || !surface.need_buffer_sync
         || surface.post_sync_width == 0 || surface.post_sync_height == 0)
@@ -2966,11 +3060,15 @@ static BufferSyncRequest mirror_copy_back_request(const VKState &state, const Co
         const uint32_t row_stride = (align(static_cast<uint32_t>(surface.original_width), 32) >> 5) * tile_bytes;
         const uint32_t row_bytes = ((align(x1, 32) - x0) >> 5) * tile_bytes;
         const uint32_t rows = (align(y1, 32) - y0) >> 5;
-        return { surface.data.address() + (y0 >> 5) * row_stride + (x0 >> 5) * tile_bytes, (rows - 1) * row_stride + row_bytes, row_stride, row_bytes, rows };
+        BufferSyncRequest request{ surface.data.address() + (y0 >> 5) * row_stride + (x0 >> 5) * tile_bytes, (rows - 1) * row_stride + row_bytes, row_stride, row_bytes, rows };
+        use_cached_copy(request, surface, x0, y0, x1, y1);
+        return request;
     }
     const uint32_t row_bytes = surface.post_sync_width * bpp;
-    return { surface.data.address() + y0 * surface.stride_bytes + x0 * bpp, (surface.post_sync_height - 1) * surface.stride_bytes + row_bytes,
+    BufferSyncRequest request{ surface.data.address() + y0 * surface.stride_bytes + x0 * bpp, (surface.post_sync_height - 1) * surface.stride_bytes + row_bytes,
         surface.stride_bytes, row_bytes, surface.post_sync_height };
+    use_cached_copy(request, surface, x0, y0, x0 + surface.post_sync_width, y0 + surface.post_sync_height);
+    return request;
 }
 
 BufferSyncRequest VKSurfaceCache::scene_copy_back_request(const ColorSurfaceCacheInfo &surface) const {
@@ -2986,11 +3084,15 @@ BufferSyncRequest VKSurfaceCache::scene_copy_back_request(const ColorSurfaceCach
         const uint32_t ty0 = y0 >> 5;
         const uint32_t row_bytes = ((align(x0 + surface.post_sync_width, 32) >> 5) - tx0) * tile_bytes;
         const uint32_t rows = (align(y0 + surface.post_sync_height, 32) >> 5) - ty0;
-        return { surface.data.address() + ty0 * row_stride + tx0 * tile_bytes, (rows - 1) * row_stride + row_bytes, row_stride, row_bytes, rows };
+        BufferSyncRequest request{ surface.data.address() + ty0 * row_stride + tx0 * tile_bytes, (rows - 1) * row_stride + row_bytes, row_stride, row_bytes, rows };
+        use_cached_copy(request, surface, x0, y0, x0 + surface.post_sync_width, y0 + surface.post_sync_height);
+        return request;
     }
     const uint32_t row_bytes = surface.post_sync_width * bpp;
-    return { surface.data.address() + y0 * surface.stride_bytes + x0 * bpp, (surface.post_sync_height - 1) * surface.stride_bytes + row_bytes,
+    BufferSyncRequest request{ surface.data.address() + y0 * surface.stride_bytes + x0 * bpp, (surface.post_sync_height - 1) * surface.stride_bytes + row_bytes,
         surface.stride_bytes, row_bytes, surface.post_sync_height };
+    use_cached_copy(request, surface, x0, y0, x0 + surface.post_sync_width, y0 + surface.post_sync_height);
+    return request;
 }
 
 static const uint8_t *mirror_rows(VKState &state, const BufferSyncRequest &request) {
@@ -3002,11 +3104,14 @@ static const uint8_t *mirror_rows(VKState &state, const BufferSyncRequest &reque
 }
 
 static void copy_mirror_to_guest(VKState &state, MemState &mem, const BufferSyncRequest &request) {
-    const uint8_t *const src = mirror_rows(state, request);
+    const uint8_t *src = mirror_rows(state, request);
     if (!src) {
         LOG_ERROR("Buffer Sync request for {}-{} is not fully mapped", log_hex(request.location), log_hex(request.location + request.size));
         return;
     }
+    std::unique_lock<std::mutex> cached_copy_lock;
+    if (const uint8_t *const cached = state.surface_cache.cached_copy_rows(request, cached_copy_lock))
+        src = cached;
     surface_sync_internal_write = true;
     for (uint32_t row = 0; row < request.row_count; row++)
         memcpy_to_guest(mem, request.location + row * request.row_stride, src + static_cast<size_t>(row) * request.row_stride, request.row_bytes);
@@ -3536,7 +3641,7 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
         if (!copy_buffer.buffer) {
             copy_buffer.size = static_cast<vk::DeviceSize>(pixel_stride) * last_written_surface->original_height * vk::blockSize(last_written_surface->texture.format);
             // the CPU repack reads this whole buffer back so it must be host-cached. Reading write-combined memory costs ~60ms for a 4MB surface.
-            copy_buffer.init_buffer(vk::BufferUsageFlagBits::eTransferDst, vkutil::vma_readback_alloc);
+            copy_buffer.init_buffer(vk::BufferUsageFlagBits::eTransferDst, state.read_back_needs_cached_copy ? vkutil::vma_cached_readback_alloc : vkutil::vma_readback_alloc);
         }
 
         buffer = copy_buffer.buffer;
@@ -3584,15 +3689,17 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
         copy.imageExtent = { sync_w, sync_h, 1 };
     }
 
+    const uint32_t texel_bytes = static_cast<uint32_t>(vk::blockSize(sync_format));
+    vk::DeviceSize layout_bytes = static_cast<vk::DeviceSize>(pixel_stride) * last_written_surface->original_height * texel_bytes;
+    std::vector<vk::BufferImageCopy> copies;
     if (tiled_layout) {
         // tiled memory holds 32x32 tiles one after another so every tile is copied straight into its own place
-        const uint32_t texel_bytes = static_cast<uint32_t>(vk::blockSize(sync_format));
         const uint32_t tiles_per_row = align(last_written_surface->original_width, 32) >> 5;
         const uint32_t tile_rows = align(last_written_surface->original_height, 32) >> 5;
         const int32_t sync_x1 = std::min(sync_x0 + static_cast<int32_t>(sync_w), static_cast<int32_t>(last_written_surface->original_width));
         const int32_t sync_y1 = std::min(sync_y0 + static_cast<int32_t>(sync_h), static_cast<int32_t>(last_written_surface->original_height));
-        std::vector<vk::BufferImageCopy> tile_copies;
-        tile_copies.reserve(tiles_per_row * tile_rows);
+        layout_bytes = static_cast<vk::DeviceSize>(tiles_per_row) * tile_rows * 1024 * texel_bytes;
+        copies.reserve(tiles_per_row * tile_rows);
         for (uint32_t ty = 0; ty < tile_rows; ty++) {
             for (uint32_t tx = 0; tx < tiles_per_row; tx++) {
                 const int32_t tile_x0 = static_cast<int32_t>(tx << 5), tile_y0 = static_cast<int32_t>(ty << 5);
@@ -3601,7 +3708,7 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
                 if (x1 <= x0 || y1 <= y0)
                     continue;
                 const uint32_t texel_in_tile = (static_cast<uint32_t>(y0 - tile_y0) << 5) | static_cast<uint32_t>(x0 - tile_x0);
-                tile_copies.push_back(vk::BufferImageCopy{
+                copies.push_back(vk::BufferImageCopy{
                     .bufferOffset = offset + (static_cast<vk::DeviceSize>(ty * tiles_per_row + tx) * 1024 + texel_in_tile) * texel_bytes,
                     .bufferRowLength = 32,
                     .bufferImageHeight = 32,
@@ -3610,10 +3717,47 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
                     .imageExtent = { static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0), 1 } });
             }
         }
-        if (!tile_copies.empty())
-            cmd_buffer.copyImageToBuffer(image_to_copy, image_layout, buffer, tile_copies);
     } else {
-        cmd_buffer.copyImageToBuffer(image_to_copy, image_layout, buffer, copy);
+        copies.push_back(copy);
+    }
+    if (!copies.empty())
+        cmd_buffer.copyImageToBuffer(image_to_copy, image_layout, buffer, copies);
+
+    last_written_surface->cached_copy_ready = false;
+    if (state.read_back_needs_cached_copy && !copies.empty()) {
+        // not worth a second copy below this
+        constexpr uint32_t min_cached_copy_bytes = KiB(4);
+        // guest memory gets back whole tiles
+        const bool can_be_read_back = !tiled_layout || ((sync_x0 | sync_y0 | sync_w | sync_h) % 32) == 0;
+        const bool large_enough = sync_w * sync_h * texel_bytes >= min_cached_copy_bytes;
+        const bool is_read_back = last_written_surface->need_buffer_sync && state.mapping_method == MappingMethod::DoubleBuffer;
+        vk::Buffer cpu_buffer = needs_copy_buffer ? buffer : vk::Buffer();
+        if (is_read_back && can_be_read_back && large_enough) {
+            if (!last_written_surface->cached_copy) {
+                last_written_surface->cached_copy = std::make_unique<vkutil::Buffer>(layout_bytes);
+                last_written_surface->cached_copy->init_buffer(vk::BufferUsageFlagBits::eTransferDst, vkutil::vma_cached_readback_alloc);
+            }
+            const vkutil::Buffer &cached_copy = *last_written_surface->cached_copy;
+            if (cached_copy.mapped_data && cached_copy.size >= layout_bytes) {
+                for (vk::BufferImageCopy &region : copies)
+                    region.bufferOffset -= offset;
+                cmd_buffer.copyImageToBuffer(image_to_copy, image_layout, cached_copy.buffer, copies);
+                cpu_buffer = cached_copy.buffer;
+                last_written_surface->cached_copy_ready = true;
+            }
+        }
+        if (cpu_buffer) {
+            const vk::BufferMemoryBarrier host_read{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eHostRead,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = cpu_buffer,
+                .offset = 0,
+                .size = VK_WHOLE_SIZE
+            };
+            cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, {}, host_read, {});
+        }
     }
 
     if (!last_written_surface->gpu_read_sync_only)
@@ -3713,8 +3857,11 @@ void VKSurfaceCache::perform_post_surface_sync(const MemState &mem, const PostSu
 
     const bool reads_copy_buffer = surface_sync_needs_u4u4u4u4_repack(*surface) || surface_sync_needs_f10_repack(*surface)
         || surface_sync_needs_se5_repack(*surface) || format_need_additional_memory(surface->format);
-    if (reads_copy_buffer && (!surface->copy_buffer || !surface->copy_buffer->mapped_data))
-        return;
+    if (reads_copy_buffer) {
+        if (!surface->copy_buffer || !surface->copy_buffer->mapped_data)
+            return;
+        state.allocator.invalidateAllocation(surface->copy_buffer->allocation, 0, VK_WHOLE_SIZE);
+    }
 
     const uint32_t pixel_stride = (surface->stride_bytes * 8) / gxm::bits_per_pixel(surface->format);
     uint8_t *pixels = surface->data.cast<uint8_t>().get(mem);

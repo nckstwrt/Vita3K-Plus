@@ -1989,6 +1989,8 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
 }
 
 static constexpr uint32_t NEAR_CLIP_VARYING_LOCATION = 15;
+// host float rounding can push geometry placed exactly on the near or far plane a ULP or two past it
+static constexpr float CLIP_PLANE_TOLERANCE = 1e-5f;
 
 static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvShaderParameters &parameters,
     const SceGxmProgram &program, utils::SpirvUtilFunctions &utils, const FeatureState &features, TranslationState &translation_state) {
@@ -2227,6 +2229,18 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
                     // multiply by w because it will be re-divided by w during screen normalization
                     z = b.createBinOp(spv::OpFMul, f32, z, w);
 
+                    // without clip distances the GPU itself clips at 0 and w
+                    if (translation_state.is_vulkan && !features.support_clip_distance) {
+                        const auto builtin = [&](const GLSLstd450 op, const std::vector<spv::Id> &args) { return b.createBuiltinCall(f32, utils.std_builtins, op, args); };
+                        const spv::Id above_near = builtin(GLSLstd450FMax, { z, zero });
+                        const spv::Id inside = builtin(GLSLstd450FMin, { above_near, w });
+                        const spv::Id outside_by = builtin(GLSLstd450FAbs, { b.createBinOp(spv::OpFSub, f32, z, inside) });
+                        const spv::Id distance = builtin(GLSLstd450FAbs, { w });
+                        const spv::Id rounding = b.createBinOp(spv::OpFMul, f32, distance, b.makeFloatConstant(CLIP_PLANE_TOLERANCE));
+                        const spv::Id is_rounding = b.createBinOp(spv::OpFOrdLessThanEqual, b.makeBoolType(), outside_by, rounding);
+                        z = b.createTriOp(spv::OpSelect, f32, is_rounding, inside, z);
+                    }
+
                     b.createStore(z, z_ref);
 
                     // no gl_ClipDistance here (Mali) so the eye-plane guard below is not emitted. Workaround it.
@@ -2257,14 +2271,12 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
                     const spv::Id near_distance = near_distance_var != spv::NoResult ? b.createLoad(near_distance_var, spv::NoPrecision) : b.createBinOp(spv::OpFAdd, f32, clip_z, clip_w);
                     b.createStore(near_distance, clip_dist1_ref);
 
-                    // host float rounding can push geometry placed exactly on the far plane a ULP or two past it
-                    constexpr float far_plane_tolerance = 1e-5f;
                     const spv::Id clip_dist2_ref = utils::create_access_chain(b, spv::StorageClassOutput, clip_var, { b.makeIntConstant(2) });
                     spv::Id far_distance = b.makeFloatConstant(1.0f);
                     if (translation_state.render_info_id != spv::NoResult) {
                         const spv::Id far_clip_ref = utils::create_access_chain(b, spv::StorageClassUniform, translation_state.render_info_id, { b.makeIntConstant(VERT_UNIFORM_far_clip) });
                         const spv::Id far_clip = b.createLoad(far_clip_ref, spv::NoPrecision);
-                        const spv::Id tolerant_w = b.createBinOp(spv::OpFMul, f32, clip_w, b.makeFloatConstant(1.0f + far_plane_tolerance));
+                        const spv::Id tolerant_w = b.createBinOp(spv::OpFMul, f32, clip_w, b.makeFloatConstant(1.0f + CLIP_PLANE_TOLERANCE));
                         const spv::Id beyond_far = b.createBinOp(spv::OpFSub, f32, tolerant_w, clip_z);
                         far_distance = b.createBuiltinCall(f32, utils.std_builtins, GLSLstd450FMix, { far_distance, beyond_far, far_clip });
                     }
@@ -2544,14 +2556,20 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
             utils.pixel_killed = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, b.makeBoolType(), "pixel_killed", b.makeBoolConstant(false));
 
         // no gl_ClipDistance on Mali so drop the fragments in front of the GXM near plane which the vertex program could not clip
+        // where the GPU clips them itself the test is left out: with it the depth and stencil tests cannot be done before the shader
         if (needs_near_clip) {
+            const spv::Id near_clip_test = b.makeBoolConstant(true, true);
+            b.addDecoration(near_clip_test, spv::DecorationSpecId, (int)NEAR_CLIP_TEST_SPECIALIZATION_ID);
+            b.addName(near_clip_test, "near_clip_test");
             const spv::Id near_clip_in = b.createVariable(spv::NoPrecision, spv::StorageClassInput, b.makeFloatType(32), "v_NearClip");
             b.addDecoration(near_clip_in, spv::DecorationLocation, NEAR_CLIP_VARYING_LOCATION);
             translation_state.interfaces.push_back(near_clip_in);
+            spv::Builder::If near_clip_test_cond(near_clip_test, spv::SelectionControlMaskNone, b);
             const spv::Id in_front = b.createBinOp(spv::OpFOrdLessThan, b.makeBoolType(), b.createLoad(near_clip_in, spv::NoPrecision), b.makeFloatConstant(0.0f));
             spv::Builder::If near_clip_cond(in_front, spv::SelectionControlMaskNone, b);
             utils::kill_pixel(b, utils, "near_clip");
             near_clip_cond.makeEndIf();
+            near_clip_test_cond.makeEndIf();
         }
 
         if (interlocked) {

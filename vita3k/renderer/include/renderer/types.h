@@ -100,6 +100,13 @@ struct GxmStencilStateValues {
     uint8_t ref = 0; // TODO What's the default value?
 };
 
+// what drops the geometry in front of the GXM near plane on Vulkan devices without clip distances
+enum class NearClip : uint8_t {
+    FragmentTest,
+    Gpu, // its own clipping, with the depth clamp off
+    NotNeeded,
+};
+
 // we hash the first part of this state as a key for the pipeline cache in vulkan
 struct GxmRecordState {
     Sha256Hash vertex_program_hash;
@@ -127,8 +134,9 @@ struct GxmRecordState {
 
     bool is_maskupdate = false;
     bool is_gamma_corrected = false;
+    NearClip near_clip = NearClip::FragmentTest;
 
-    uint8_t _padding[6] = {};
+    uint8_t _padding[5] = {};
 
     // Do not put any state not used for the Vulkan pipeline creation before vertex_streams
     std::array<GXMStreamInfo, SCE_GXM_MAX_VERTEX_STREAMS> vertex_streams;

@@ -28,6 +28,8 @@
 
 #include <io/state.h>
 
+#include <mem/write_watch.h>
+
 static const uint32_t page_size = []() -> uint32_t {
 #ifdef _WIN32
     SYSTEM_INFO system_info = {};
@@ -56,6 +58,7 @@ SceOff FileStats::read(void *input_data, const int element_size, const SceSize e
         return -1;
     }
 
+    const GuestKernelWrite kernel_write(input_data, static_cast<size_t>(element_size) * element_count);
     volatile uint8_t *input_addr = reinterpret_cast<volatile uint8_t *>(input_data);
     for (int i = 0; i < element_size * element_count; i += page_size)
         input_addr[i] = input_addr[i];

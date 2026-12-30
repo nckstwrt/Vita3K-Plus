@@ -20,6 +20,7 @@
 #include <mem/allocator.h>
 #include <mem/functions.h>
 #include <mem/util.h>
+#include <mem/write_watch.h>
 
 #include <map>
 #include <memory>
@@ -94,4 +95,6 @@ struct MemState {
     uint64_t transition_count = 0;
     uint64_t transition_recopy_events = 0;
     uint64_t transition_recopy_events_fully_parked = 0;
+
+    WriteWatch write_watch;
 };

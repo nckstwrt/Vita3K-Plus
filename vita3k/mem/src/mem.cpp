@@ -77,7 +77,7 @@ static std::string get_error_msg() {
 }
 #endif
 
-bool init(MemState &state, const bool use_page_table) {
+bool init(MemState &state, const bool use_page_table, const bool use_write_watch) {
 #ifdef _WIN32
     SYSTEM_INFO system_info = {};
     GetSystemInfo(&system_info);
@@ -143,6 +143,8 @@ bool init(MemState &state, const bool use_page_table) {
         state.page_table = PageTable(new PagePtr[TOTAL_MEM_SIZE / KiB(4)]);
         // we use an absolute offset (it is faster), so each entry is the same
         std::fill_n(state.page_table.get(), TOTAL_MEM_SIZE / KiB(4), state.memory.get());
+    } else if (use_write_watch) {
+        state.write_watch.start(state);
     }
 
     return true;
@@ -272,13 +274,16 @@ static Address alloc_inner(MemState &state, uint32_t start_page, uint32_t page_c
     uint8_t *const commit_ptr = &state.memory[commit_start];
 
     // Make memory chunk available to access
+    {
+        const auto watch_lock = state.write_watch.before_protection(commit_start, commit_size, MemPerm::ReadWrite);
 #ifdef _WIN32
-    const void *const ret = VirtualAlloc(commit_ptr, commit_size, MEM_COMMIT, PAGE_READWRITE);
-    LOG_CRITICAL_IF(!ret, "VirtualAlloc failed: {}", get_error_msg());
+        const void *const ret = VirtualAlloc(commit_ptr, commit_size, MEM_COMMIT, PAGE_READWRITE);
+        LOG_CRITICAL_IF(!ret, "VirtualAlloc failed: {}", get_error_msg());
 #else
-    const int ret = mprotect(commit_ptr, commit_size, PROT_READ | PROT_WRITE);
-    LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
+        const int ret = mprotect(commit_ptr, commit_size, PROT_READ | PROT_WRITE);
+        LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
 #endif
+    }
     zero_shared_host_pages(state, addr, size);
 
     AllocMemPage &page = state.alloc_table[page_num];
@@ -393,7 +398,7 @@ static void align_to_page(MemState &state, Address &addr, Address &size) {
     size = end - addr;
 }
 
-static void apply_host_protect(uint8_t *target, size_t size, const MemPerm perm, size_t host_page_size) {
+static bool apply_host_protect(uint8_t *target, size_t size, const MemPerm perm, size_t host_page_size) {
     uint8_t *aligned_start = reinterpret_cast<uint8_t *>(
         align_down(reinterpret_cast<uintptr_t>(target), host_page_size));
     uint8_t *aligned_end = reinterpret_cast<uint8_t *>(align(reinterpret_cast<uintptr_t>(target + size), host_page_size));
@@ -403,9 +408,11 @@ static void apply_host_protect(uint8_t *target, size_t size, const MemPerm perm,
     DWORD old_protect = 0;
     const BOOL ret = VirtualProtect(aligned_start, aligned_size, (perm == MemPerm::None) ? PAGE_NOACCESS : ((perm == MemPerm::ReadOnly) ? PAGE_READONLY : PAGE_READWRITE), &old_protect);
     LOG_CRITICAL_IF(!ret, "VirtualAlloc failed: {}", get_error_msg());
+    return ret != 0;
 #else
     const int ret = mprotect(aligned_start, aligned_size, (perm == MemPerm::None) ? PROT_NONE : ((perm == MemPerm::ReadOnly) ? PROT_READ : (PROT_READ | PROT_WRITE)));
     LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
+    return ret == 0;
 #endif
 }
 
@@ -443,7 +450,9 @@ static void apply_host_protect_paged(MemState &state, Address addr, uint32_t siz
     if (size == 0)
         return;
     if (!state.use_page_table) {
-        apply_host_protect(&state.memory[addr], size, perm, state.host_page_size);
+        const auto watch_lock = state.write_watch.before_protection(addr, size, perm);
+        if (!apply_host_protect(&state.memory[addr], size, perm, state.host_page_size))
+            state.write_watch.protection_failed(addr, size);
         return;
     }
     const uint64_t end = static_cast<uint64_t>(addr) + size;
@@ -695,6 +704,9 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
         vaddr = static_cast<Address>(fault_addr - memory_addr);
     }
 
+    if (state.write_watch.open_after_fault(addr))
+        return true;
+
     if (!is_valid_addr(state, vaddr)) {
         static std::atomic<uint32_t> invalid_count{ 0 };
         if (invalid_count.fetch_add(1, std::memory_order_relaxed) < 8)
@@ -721,8 +733,11 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
 
     // HACK: keep going recovery for faults with no covering protect_tree entry
     const auto unhandled_but_valid = [&]() {
-        apply_host_protect(reinterpret_cast<uint8_t *>(align_down(fault_addr, state.host_page_size)),
-            state.host_page_size, MemPerm::ReadWrite, state.host_page_size);
+        {
+            const auto watch_lock = state.write_watch.before_protection(vaddr, 1, MemPerm::ReadWrite);
+            apply_host_protect(reinterpret_cast<uint8_t *>(align_down(fault_addr, state.host_page_size)),
+                state.host_page_size, MemPerm::ReadWrite, state.host_page_size);
+        }
         const bool arena_fault = fault_addr >= memory_addr && fault_addr < memory_addr + TOTAL_MEM_SIZE;
         const bool stale_host_pointer = arena_fault && state.use_page_table && state.page_table[vaddr / KiB(4)] != state.memory.get();
         if (stale_host_pointer) {
@@ -852,6 +867,15 @@ bool is_protecting(MemState &state, Address addr, MemPerm *perm) {
     }
 
     return false;
+}
+
+uint64_t watch_guest_writes(MemState &state, const Address addr, const uint32_t size) {
+    if (!state.write_watch.active())
+        return 0;
+    const std::unique_lock<std::mutex> lock(state.generation_mutex, std::try_to_lock);
+    if (!lock || addr < state.host_page_size || !is_valid_addr_range(state, addr, addr + size))
+        return 0;
+    return state.write_watch.watch(addr, size);
 }
 
 // Verify that dst is a faithful copy of src after the bulk memcpy of a page-table transition
@@ -1151,6 +1175,7 @@ void free(MemState &state, Address address) {
     const Address region_start = page_num * STANDARD_PAGE_SIZE;
     const Address region_end = region_start + page.size * STANDARD_PAGE_SIZE;
 
+    state.write_watch.forget(region_start, region_end - region_start);
     decommit_free_host_pages(state, region_start, region_end);
 }
 
@@ -1192,6 +1217,7 @@ void deinit_mem(MemState &state) {
         state.protect_tree.clear();
     }
 
+    state.write_watch.stop();
     state.memory.reset();
     state.alloc_table.reset();
     state.allocator.reset();

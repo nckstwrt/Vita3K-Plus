@@ -155,8 +155,10 @@ void VKState::wait_thread_function(const MemState &mem) {
                                LOG_ERROR("Buffer Sync request for {}-{} is not fully mapped", log_hex(request.location), log_hex(request.location + request.size));
                                return;
                            }
-                           uint8_t *src = reinterpret_cast<uint8_t *>(std::get<vkutil::Buffer>(mem_it->second.buffer_impl).mapped_data);
-                           src += request.location - mem_it->first;
+                           std::unique_lock<std::mutex> cached_copy_lock;
+                           const uint8_t *src = state.surface_cache.cached_copy_rows(request, cached_copy_lock);
+                           if (!src)
+                               src = static_cast<const uint8_t *>(std::get<vkutil::Buffer>(mem_it->second.buffer_impl).mapped_data) + (request.location - mem_it->first);
                            renderer::vulkan::surface_sync_internal_write = true;
                            if (request.row_stride != 0) {
                                uint8_t *dst = reinterpret_cast<uint8_t *>(Ptr<void>(request.location).get(mem));
@@ -565,6 +567,8 @@ void VKContext::start_render_pass(bool create_descriptor_set) {
     curr_clear_values[2].depthStencil = ds_clear;
     curr_renderpass_info.setClearValues(curr_clear_values);
     render_cmd.beginRenderPass(curr_renderpass_info, vk::SubpassContents::eInline);
+    if (macrotile_replay.active)
+        macrotile_replay.block_drawn[macrotile_replay.pass_index] = ++state.surface_cache.block_clock;
 
     // set the renderpass info ready in case we need to switch between classic and framebuffer fetch usage
     curr_renderpass_info.setClearValues(nullptr);
@@ -846,16 +850,7 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
 
             // we must sync the two buffers
             if (surface_info && surface_info->need_buffer_sync) {
-                if (surface_info->partial_write_back) {
-                    // only the rows of the rect the GPU copied are fresh in the mirror the rest of it may be older than guest memory
-                    const uint32_t bpp = gxm::bits_per_pixel(surface_info->format) / 8;
-                    const uint32_t row_stride_bytes = surface_info->stride_bytes;
-                    const Address rect_start = surface_info->data.address() + static_cast<uint32_t>(surface_info->post_sync_y0) * row_stride_bytes + static_cast<uint32_t>(surface_info->post_sync_x0) * bpp;
-                    const uint32_t rect_row_bytes = surface_info->post_sync_width * bpp;
-                    const uint32_t rect_row_count = surface_info->post_sync_height;
-                    if (rect_row_count > 0 && rect_row_bytes > 0)
-                        state.request_queue.push(BufferSyncRequest{ rect_start, (rect_row_count - 1) * row_stride_bytes + rect_row_bytes, row_stride_bytes, rect_row_bytes, rect_row_count });
-                } else if (render_target->has_macroblock_sync && state.res_multiplier != 1.0f && rendered_rect_x1 > rendered_rect_x0 && rendered_rect_y1 > rendered_rect_y0) {
+                if (!surface_info->partial_write_back && render_target->has_macroblock_sync && state.res_multiplier != 1.0f && rendered_rect_x1 > rendered_rect_x0 && rendered_rect_y1 > rendered_rect_y0) {
                     const uint32_t bpp = gxm::bits_per_pixel(surface_info->format) / 8;
                     const uint32_t row_stride_bytes = surface_info->stride_bytes;
                     const int32_t nx0 = static_cast<int32_t>(rendered_rect_x0 / state.res_multiplier);
@@ -865,8 +860,12 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
                     const Address rect_start = surface_info->data.address() + ny0 * row_stride_bytes + nx0 * bpp;
                     const uint32_t rect_row_bytes = static_cast<uint32_t>(nx1 - nx0) * bpp;
                     const uint32_t rect_row_count = static_cast<uint32_t>(ny1 - ny0);
-                    if (rect_row_count > 0 && rect_row_bytes > 0)
-                        state.request_queue.push(BufferSyncRequest{ rect_start, (rect_row_count - 1) * row_stride_bytes + rect_row_bytes, row_stride_bytes, rect_row_bytes, rect_row_count });
+                    if (rect_row_count > 0 && rect_row_bytes > 0) {
+                        BufferSyncRequest copy_back{ rect_start, (rect_row_count - 1) * row_stride_bytes + rect_row_bytes, row_stride_bytes, rect_row_bytes, rect_row_count };
+                        if (surface_info->tiling != SurfaceTiling::Tiled)
+                            use_cached_copy(copy_back, *surface_info, nx0, ny0, nx1, ny1);
+                        state.request_queue.push(copy_back);
+                    }
                 } else {
                     // the rest of the GPU's copy is older than guest memory
                     const BufferSyncRequest copy_back = state.surface_cache.scene_copy_back_request(*surface_info);
@@ -1180,6 +1179,7 @@ void VKContext::macrotile_replay_begin(const uint16_t grid_x, const uint16_t gri
     r.active = true;
     r.grid_x = grid_x;
     r.grid_y = grid_y;
+    r.pass_index = 0;
     r.record = record;
     r.hints = shader_hints;
     r.viewport = viewport;
@@ -1196,6 +1196,8 @@ void VKContext::macrotile_replay_begin(const uint16_t grid_x, const uint16_t gri
 
     if (in_renderpass)
         stop_render_pass();
+    r.begin_clock = ++state.surface_cache.block_clock;
+    r.block_drawn.fill(0);
     const auto snapshot = [&](const vkutil::Image &source, vkutil::Image &copy) {
         const bool recreate = !copy.image || copy.width != source.width || copy.height != source.height || copy.format != source.format;
         if (recreate) {

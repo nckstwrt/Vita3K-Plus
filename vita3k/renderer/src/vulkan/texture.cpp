@@ -82,6 +82,7 @@ uint64_t VKTextureCache::release_all_cached_textures() {
         info.dirty = false;
         info.use_hash = false;
         info.last_hash_scene = 0;
+        info.watch = {};
 
         TextureCacheEntry &entry = textures[info.index];
         if (entry.texture.image) {
@@ -163,6 +164,7 @@ void VKTextureCache::evict_entry(TextureCacheInfo &info, TextureCacheEntry &entr
     info.dirty = false;
     info.use_hash = false;
     info.last_hash_scene = 0;
+    info.watch = {};
     if (deferred) {
         release_image(entry);
     } else {

@@ -42,6 +42,8 @@ static constexpr uint32_t SURFACE_CAST_SPECIALIZATION_ID = 1;
 // The draw's depth compare op and depth write enable, for a program using the depth mirror
 static constexpr uint32_t DEPTH_MIRROR_FUNC_SPECIALIZATION_ID = 2;
 static constexpr uint32_t DEPTH_MIRROR_WRITE_SPECIALIZATION_ID = 3;
+// Setting this constant to false leaves the near plane test of devices without clip distances out of a fragment shader
+static constexpr uint32_t NEAR_CLIP_TEST_SPECIALIZATION_ID = 4;
 
 enum struct Target {
     GLSLOpenGL,

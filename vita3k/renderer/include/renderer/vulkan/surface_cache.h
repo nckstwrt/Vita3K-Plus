@@ -106,6 +106,9 @@ struct CastedTexture {
     uint32_t cropped_height = 0;
     SceGxmColorBaseFormat format;
     uint64_t copy_recording = 0;
+    // VKSurfaceCache::block_clock of the copy if it was made while its surface was drawn block by block (0 otherwise)
+    uint64_t copied_at = 0;
+    bool copied_from_raw = false;
 };
 
 struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
@@ -166,6 +169,11 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     // only used for 3-component rgb textures which can't be copied directly
     std::unique_ptr<vkutil::Buffer> copy_buffer;
 
+    // see VKState::read_back_needs_cached_copy, same layout as the surface in guest memory
+    std::unique_ptr<vkutil::Buffer> cached_copy;
+    // the last sync has written to cached_copy too
+    bool cached_copy_ready = false;
+
     // staging buffer used to reload guest memory content into the surface image after the
     // game wrote the surface's memory with the CPU while the surface sat idle
     std::unique_ptr<vkutil::Buffer> upload_buffer;
@@ -224,6 +232,9 @@ struct CubeSurfaceTexture {
 // set while the emulator itself writes surface data back to guest memory, so the
 // surface write traps can tell emulator write-backs apart from genuine guest writes
 extern thread_local bool surface_sync_internal_write;
+
+// lets a copy-back of these pixels read cached_copy if the last sync has put all of them there
+void use_cached_copy(BufferSyncRequest &request, const ColorSurfaceCacheInfo &surface, int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 
 struct DepthSurfaceView {
     vkutil::Image depth_view;
@@ -535,6 +546,9 @@ public:
             last_written_surface->content_is_blended = true;
     }
 
+    // counts the render passes of the scenes drawn block by block
+    uint64_t block_clock = 0;
+
     // a submitting mid-scene flush syncs the surface which forgets it and then hands it back as the scene keeps drawing
     ColorSurfaceCacheInfo *get_last_written_surface() const {
         return last_written_surface;
@@ -579,6 +593,8 @@ public:
 
     // Called after the render has been done
     void perform_post_surface_sync(const MemState &mem, const PostSurfaceSyncRequest &request);
+    // null if the request has no cached copy or its surface is gone, the lock keeps the surface while the rows are read
+    const uint8_t *cached_copy_rows(const BufferSyncRequest &request, std::unique_lock<std::mutex> &lock);
 
     // destroy all framebuffers associated with render_target
     // (meaning their color or depth-stencil surface is not backed by memory)

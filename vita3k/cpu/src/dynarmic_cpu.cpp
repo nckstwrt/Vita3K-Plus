@@ -666,7 +666,11 @@ std::unique_ptr<Dynarmic::A32::Jit> DynarmicCPU::make_jit() {
     config.optimizations = cpu_opt ? Dynarmic::all_safe_optimizations : Dynarmic::no_optimizations;
     config.enable_cycle_counting = false;
 
-    return std::make_unique<Dynarmic::A32::Jit>(config);
+    auto new_jit = std::make_unique<Dynarmic::A32::Jit>(config);
+    // the first Jit of the process installs its fault handler
+    if (parent->mem->write_watch.started())
+        look_at_faults_first();
+    return new_jit;
 }
 
 DynarmicCPU::DynarmicCPU(CPUState *state, std::size_t processor_id, bool cpu_opt)

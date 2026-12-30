@@ -448,6 +448,54 @@ bool TextureCache::content_left_address(const TextureCacheInfo &info, const MemS
     return !info.content_registered || (hash_texture_data(info.texture, info.texture_size, mem) ^ 1) != info.registered_hash;
 }
 
+// an unchanged texture is no longer read each scene once its memory is watched
+bool TextureCache::content_changed(TextureCacheInfo &info, const SceGxmTexture &gxm_texture, MemState &mem) {
+    const bool as_replacement = import_textures || export_textures;
+    const auto check = [&] {
+        const uint64_t previous_hash = info.hash;
+        info.hash = as_replacement ? hash_texture_nostride(gxm_texture, mem) : hash_texture_data(gxm_texture, info.texture_size, mem) ^ 1;
+        return info.hash != previous_hash;
+    };
+
+    const bool palette_unknown = gxm_texture.palette_addr == 0 && gxm::is_paletted_format(gxm::get_base_format(gxm::get_format(gxm_texture)));
+    if (!mem.write_watch.active() || as_replacement || palette_unknown)
+        return check();
+
+    TextureCacheInfo::Watch &watch = info.watch;
+    const Address address = gxm_texture.data_addr << 2;
+    const auto unwritten = [&] {
+        return mem.write_watch.unwritten_since(watch.since, address, info.texture_size);
+    };
+    if (watch.since != 0) {
+        if (unwritten()) {
+            // some are compared all the same so a write that went unnoticed cannot stay on screen
+            constexpr uint32_t skips_per_comparison = 64;
+            const bool compare = watch.skipped == 0 || (watch.skipped + info.index) % skips_per_comparison == 0;
+            watch.skipped++;
+            if (!compare || !check())
+                return false;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (unwritten()) {
+                LOG_ERROR("Unhandled write to the watched texture at {} ({} bytes), all textures are compared every scene from now on", log_hex(address), info.texture_size);
+                mem.write_watch.give_up();
+            }
+            watch = {};
+            return true;
+        }
+        // memory written often is cheaper to compare each time
+        const uint32_t checks_needed = watch.skipped >= 600 ? TextureCacheInfo::Watch{}.checks_needed : std::min(watch.checks_needed * 2, 256u);
+        watch = {};
+        watch.checks_needed = checks_needed;
+    }
+
+    // watched before it is read so a write in between counts
+    if (watch.steady_checks >= watch.checks_needed)
+        watch.since = watch_guest_writes(mem, address, info.texture_size);
+    const bool changed = check();
+    watch.steady_checks = changed ? 0 : watch.steady_checks + 1;
+    return changed;
+}
+
 void TextureCache::move_entry(TextureCacheInfo &info, const TextureGxmDataRepr &texture_repr, const uint32_t texture_size, const uint64_t hash) {
     erase_key(info);
     texture_lookup[texture_repr] = &info;
@@ -457,6 +505,7 @@ void TextureCache::move_entry(TextureCacheInfo &info, const TextureGxmDataRepr &
     info.use_hash = true;
     info.dirty = false;
     info.last_hash_scene = current_scene;
+    info.watch = {};
 }
 
 void TextureCache::erase_key(const TextureCacheInfo &info) {
@@ -1060,6 +1109,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             info->palette_hash = palette_hash;
             info->use_hash = should_use_hash;
             info->last_hash_scene = current_scene;
+            info->watch = {};
             if (info->use_hash)
                 info->hash = hash;
         }
@@ -1073,13 +1123,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
                 upload = false;
             } else {
                 info->last_hash_scene = current_scene;
-                const uint64_t previous_hash = info->hash;
-                if (import_textures || export_textures)
-                    info->hash = hash_texture_nostride(gxm_texture, mem);
-                else
-                    info->hash = hash_texture_data(gxm_texture, info->texture_size, mem) ^ 1;
-
-                upload = previous_hash != info->hash;
+                upload = content_changed(*info, gxm_texture, mem);
             }
         } else {
             range_protect_begin = align(gxm_texture.data_addr << 2, mem.host_page_size);
@@ -1099,6 +1143,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
                 const uint64_t new_hash = info->hash;
                 if (info->content_registered)
                     info->hash = info->registered_hash;
+                info->watch = {};
                 move_entry(*target, texture_repr, info->texture_size, new_hash);
                 info = target;
                 index = info->index;

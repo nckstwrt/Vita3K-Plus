@@ -48,7 +48,7 @@ constexpr MemPerm most_restrictive_perm(MemPerm a, MemPerm b) {
     return MemPerm::ReadWrite;
 }
 
-bool init(MemState &state, const bool use_page_table);
+bool init(MemState &state, const bool use_page_table, const bool use_write_watch = false);
 void deinit_mem(MemState &state);
 Address alloc(MemState &state, uint32_t size, const char *name, Address start_addr = user_main_memory_start);
 Address alloc_aligned(MemState &state, uint32_t size, const char *name, unsigned int alignment, Address start_addr = user_main_memory_start);
@@ -63,6 +63,8 @@ void pin_to_arena(MemState &mem, Address addr, uint32_t size);
 void unpin_from_arena(MemState &mem, Address addr);
 void unprotect_external_mappings(MemState &mem);
 bool is_protecting(MemState &state, Address addr, MemPerm *perm = nullptr);
+// see WriteWatch::watch
+uint64_t watch_guest_writes(MemState &state, Address addr, uint32_t size);
 bool is_valid_addr(const MemState &state, Address addr);
 bool is_valid_addr_synced(MemState &state, Address addr);
 Address host_to_guest(const MemState &state, const void *host);

@@ -50,6 +50,16 @@ static bool draw_drops_fragments_beyond_far_plane(const GxmRecordState &record) 
     return drop_fragments_beyond_far_plane && front_drops && back_drops;
 }
 
+// without the depth clamp the GPU clips at depths 0 and 1
+static NearClip draw_near_clip(const VKState &state, const GxmRecordState &record) {
+    if (record.viewport_flat)
+        return NearClip::NotNeeded;
+    const bool gpu_clips = state.physical_device_features.depthClamp
+        ? record.z_offset == record.z_scale && draw_drops_fragments_beyond_far_plane(record)
+        : record.z_offset <= record.z_scale;
+    return (gpu_clips && record.z_scale > 0.0f) ? NearClip::Gpu : NearClip::FragmentTest;
+}
+
 // a program can index a uniform buffer past its declared size (therefore Double Buffer copies the rest of it too)
 constexpr uint32_t UNIFORM_SLACK_WINDOW = 16 * 1024;
 
@@ -709,6 +719,14 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     }
 
     const bool vertex_stores = shader::emulates_vertex_stores(*context.record.vertex_program_binding->program(), context.state.features);
+
+    if (!context.state.features.support_clip_distance) {
+        const NearClip near_clip = draw_near_clip(context.state, context.record);
+        if (near_clip != context.record.near_clip) {
+            context.record.near_clip = near_clip;
+            context.refresh_pipeline = true;
+        }
+    }
 
     // do we need to check for a pipeline change?
     if (context.refresh_pipeline || type != context.last_primitive) {

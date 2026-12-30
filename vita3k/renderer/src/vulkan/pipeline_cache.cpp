@@ -835,22 +835,26 @@ void PipelineCache::cleanup() {
 static const vk::SpecializationMapEntry frag_spec_entries[] = {
     { .constantID = shader::GAMMA_CORRECTION_SPECIALIZATION_ID, .offset = 0, .size = sizeof(uint32_t) },
     { .constantID = shader::SURFACE_CAST_SPECIALIZATION_ID, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
+    { .constantID = shader::NEAR_CLIP_TEST_SPECIALIZATION_ID, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
 };
 
 // indexed by (is_srgb << 1) | has_casts
-static const uint32_t frag_spec_data[4][2] = {
-    { vk::False, vk::False },
-    { vk::False, vk::True },
-    { vk::True, vk::False },
-    { vk::True, vk::True },
+static const uint32_t frag_spec_data[4][3] = {
+    { vk::False, vk::False, vk::False },
+    { vk::False, vk::True, vk::False },
+    { vk::True, vk::False, vk::False },
+    { vk::True, vk::True, vk::False },
 };
 
-static const vk::SpecializationInfo frag_spec_infos[4] = {
-    { .mapEntryCount = 2, .pMapEntries = frag_spec_entries, .dataSize = sizeof(frag_spec_data[0]), .pData = frag_spec_data[0] },
-    { .mapEntryCount = 2, .pMapEntries = frag_spec_entries, .dataSize = sizeof(frag_spec_data[1]), .pData = frag_spec_data[1] },
-    { .mapEntryCount = 2, .pMapEntries = frag_spec_entries, .dataSize = sizeof(frag_spec_data[2]), .pData = frag_spec_data[2] },
-    { .mapEntryCount = 2, .pMapEntries = frag_spec_entries, .dataSize = sizeof(frag_spec_data[3]), .pData = frag_spec_data[3] },
-};
+// the same index, and 4 more for the draws that leave the near plane test out
+static const std::array<vk::SpecializationInfo, 8> frag_spec_infos = [] {
+    std::array<vk::SpecializationInfo, 8> infos;
+    for (uint32_t i = 0; i < infos.size(); i++) {
+        const uint32_t constants = i < 4 ? 2 : 3;
+        infos[i] = vk::SpecializationInfo{ .mapEntryCount = constants, .pMapEntries = frag_spec_entries, .dataSize = constants * sizeof(uint32_t), .pData = frag_spec_data[i % 4] };
+    }
+    return infos;
+}();
 
 static const vk::SpecializationMapEntry frag_mirror_spec_entries[] = {
     { .constantID = shader::GAMMA_CORRECTION_SPECIALIZATION_ID, .offset = 0, .size = sizeof(uint32_t) },
@@ -860,9 +864,9 @@ static const vk::SpecializationMapEntry frag_mirror_spec_entries[] = {
 };
 
 // entries for constants a module does not declare are ignored and is_srgb is only declared along shader interlock
-static const vk::SpecializationInfo *fragment_spec_info(const SceGxmProgram *program, bool is_srgb, bool has_casts, const FeatureState &features) {
+static const vk::SpecializationInfo *fragment_spec_info(const SceGxmProgram *program, bool is_srgb, bool has_casts, const FeatureState &features, NearClip near_clip = NearClip::FragmentTest) {
     const bool srgb = is_srgb && features.should_use_shader_interlock() && program->is_frag_color_used();
-    return &frag_spec_infos[(srgb ? 2 : 0) | (has_casts ? 1 : 0)];
+    return &frag_spec_infos[(near_clip != NearClip::FragmentTest ? 4 : 0) | (srgb ? 2 : 0) | (has_casts ? 1 : 0)];
 }
 
 static Sha256Hash shader_cache_key(const SceGxmProgram *program, const Sha256Hash &base_hash, bool is_vertex, const shader::Hints &hints, const FeatureState &features, std::string &version_suffix) {
@@ -1685,7 +1689,7 @@ bool PipelineCache::build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveTy
     parts.is_gamma_corrected = record.is_gamma_corrected;
     parts.has_casts = has_casts;
     parts.vertex_stores = hints.vertex_store_pass && shader::emulates_vertex_stores(*vertex_program_binding.program(), state.features);
-    const vk::SpecializationInfo *fragment_spec = parts.vertex_stores ? nullptr : fragment_spec_info(gxm_fragment_shader, record.is_gamma_corrected, has_casts, state.features);
+    const vk::SpecializationInfo *fragment_spec = parts.vertex_stores ? nullptr : fragment_spec_info(gxm_fragment_shader, record.is_gamma_corrected, has_casts, state.features, record.near_clip);
 
     if (retrieve_modules) {
         const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(parts.vertex_gxp, vertex_program.hash, true, parts.maskupdate, mem, hints, false, false, cache_only);
@@ -1705,7 +1709,7 @@ bool PipelineCache::build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveTy
     };
 
     parts.rasterizer = vk::PipelineRasterizationStateCreateInfo{
-        .depthClampEnable = (enable_depth_clamp && state.physical_device_features.depthClamp) ? VK_TRUE : VK_FALSE,
+        .depthClampEnable = (enable_depth_clamp && state.physical_device_features.depthClamp && record.near_clip != NearClip::Gpu) ? VK_TRUE : VK_FALSE,
         .polygonMode = parts.vertex_stores ? vk::PolygonMode::eFill : translate_polygon_mode(record.front_polygon_mode),
         .cullMode = parts.vertex_stores ? vk::CullModeFlags() : translate_cull_mode(record.cull_mode),
         // front face is always counter clockwise
@@ -1722,7 +1726,7 @@ bool PipelineCache::build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveTy
 
     parts.fragment_spec = fragment_spec;
     if (fragment_program.depth_mirror && !parts.vertex_stores && fragment_spec) {
-        memcpy(parts.mirror_spec_data.data(), fragment_spec->pData, sizeof(frag_spec_data[0]));
+        memcpy(parts.mirror_spec_data.data(), fragment_spec->pData, 2 * sizeof(uint32_t));
         parts.mirror_spec_data[2] = static_cast<uint32_t>(parts.ds_info.depthCompareOp);
         parts.mirror_spec_data[3] = parts.ds_info.depthWriteEnable;
         parts.mirror_spec_info = vk::SpecializationInfo{

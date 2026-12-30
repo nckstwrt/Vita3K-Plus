@@ -175,6 +175,12 @@ static constexpr vma::AllocationCreateInfo vma_readback_alloc = {
     .preferredFlags = vk::MemoryPropertyFlagBits::eHostCached
 };
 
+static constexpr vma::AllocationCreateInfo vma_cached_readback_alloc = {
+    .flags = vma::AllocationCreateFlagBits::eHostAccessRandom | vma::AllocationCreateFlagBits::eMapped,
+    .usage = vma::MemoryUsage::eAuto,
+    .requiredFlags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached
+};
+
 static constexpr vma::AllocationCreateInfo vma_host_visible = {
     .flags = vma::AllocationCreateFlagBits::eHostAccessSequentialWrite,
     .usage = vma::MemoryUsage::eAuto,

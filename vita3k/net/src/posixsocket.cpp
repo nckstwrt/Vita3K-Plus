@@ -18,6 +18,8 @@
 #include <cstring>
 #include <net/socket.h>
 
+#include <mem/write_watch.h>
+
 // NOTE: This should be SCE_NET_##errname but it causes vitaQuake to softlock in online games
 #ifdef _WIN32
 #define ERROR_CASE(errname) \
@@ -185,6 +187,7 @@ int PosixSocket::get_peer_address(SceNetSockaddr *addr, unsigned int *addrlen) {
         return SCE_NET_EINVAL;
 
     sockaddr addr2{};
+    const GuestKernelWrite kernel_write(addrlen, sizeof(*addrlen));
     const auto res = ::getpeername(sock, &addr2, (socklen_t *)addrlen);
     if (res >= 0) {
         convertPosixSockaddrToSce(&addr2, addr);
@@ -199,6 +202,7 @@ int PosixSocket::get_socket_address(SceNetSockaddr *addr, unsigned int *addrlen)
         return SCE_NET_EINVAL;
 
     sockaddr addr2{};
+    const GuestKernelWrite kernel_write(addrlen, sizeof(*addrlen));
     const auto res = ::getsockname(sock, &addr2, (socklen_t *)addrlen);
     if (res >= 0) {
         convertPosixSockaddrToSce(&addr2, addr);
@@ -246,6 +250,7 @@ SocketPtr PosixSocket::accept(SceNetSockaddr *addr, unsigned int *addrlen, int &
         return nullptr;
     }
     sockaddr addr2{};
+    const GuestKernelWrite kernel_write(addrlen, sizeof(*addrlen));
     const abs_socket new_socket = ::accept(sock, &addr2, (socklen_t *)addrlen);
     if (abort_pending(is_aborted)) {
         err = SCE_NET_ERROR_EINTR;
@@ -374,6 +379,7 @@ int PosixSocket::set_socket_options(int level, int optname, const void *optval, 
 #define CASE_GETSOCKOPT(opt)                                                                              \
     case SCE_NET_##opt: {                                                                                 \
         socklen_t optlen_temp = *optlen;                                                                  \
+        const GuestKernelWrite kernel_write(optval, optlen_temp);                                         \
         auto retval = translate_return_value(getsockopt(sock, level, opt, (char *)optval, &optlen_temp)); \
         *optlen = optlen_temp;                                                                            \
         return retval;                                                                                    \
@@ -481,6 +487,8 @@ int PosixSocket::recv_packet(void *buf, unsigned int len, int flags, SceNetSocka
     }
 #endif
     const auto posix_flags = convertSceFlagsToPosix(sce_type, flags);
+    const GuestKernelWrite packet_write(buf, len);
+    const GuestKernelWrite length_write(fromlen, sizeof(*fromlen));
     if (from == nullptr) {
         res = recv(sock, (char *)buf, len, posix_flags);
     } else {

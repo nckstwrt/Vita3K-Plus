@@ -114,6 +114,8 @@ struct VKState : public renderer::State {
     vk::Format deep_stencil_use;
 
     vma::Allocator allocator;
+    // the memory that is coherent with the GPU is not cached here (Mali), so the CPU reads it ten times slower or worse
+    bool read_back_needs_cached_copy = false;
 
     uint32_t general_family_index = 0;
     uint32_t transfer_family_index = 0;

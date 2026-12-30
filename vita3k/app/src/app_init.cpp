@@ -651,7 +651,10 @@ bool late_init(EmuEnvState &state) {
     logging::set_crash_context_provider(&crash_context_provider);
 
     const bool need_page_table = state.renderer->mapping_method == MappingMethod::PageTable || state.renderer->mapping_method == MappingMethod::NativeBuffer;
-    if (!init(state.mem, need_page_table)) {
+    // the GPU never writes into guest memory itself with these two
+    const bool use_write_watch = state.renderer->current_backend == renderer::Backend::Vulkan
+        && (state.renderer->mapping_method == MappingMethod::DoubleBuffer || state.renderer->mapping_method == MappingMethod::Disabled);
+    if (!init(state.mem, need_page_table, use_write_watch)) {
         LOG_ERROR("Failed to initialize memory for emulator state!");
         return false;
     }

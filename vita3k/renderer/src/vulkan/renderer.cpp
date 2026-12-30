@@ -874,6 +874,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
 #endif
 
         bool has_cached_host_memory = false;
+        bool has_incoherent_cached_memory = false;
         for (uint32_t i = 0; i < physical_device_memory.memoryTypeCount; i++) {
             const vk::MemoryPropertyFlags f = physical_device_memory.memoryTypes[i].propertyFlags;
             const bool visible = static_cast<bool>(f & vk::MemoryPropertyFlagBits::eHostVisible);
@@ -882,7 +883,10 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             LOG_INFO("memory type {}: heap {} visible={} coherent={} cached={} device_local={}", i, physical_device_memory.memoryTypes[i].heapIndex, visible, coherent, cached, static_cast<bool>(f & vk::MemoryPropertyFlagBits::eDeviceLocal));
             if (visible && coherent && cached)
                 has_cached_host_memory = true;
+            else if (visible && cached)
+                has_incoherent_cached_memory = true;
         }
+        read_back_needs_cached_copy = !has_cached_host_memory && has_incoherent_cached_memory;
         if (!has_cached_host_memory)
             LOG_WARN("No host-cached memory type: guest atomics would fault (SIGBUS) on remapped memory, so only Double Buffer mapping is offered");
 

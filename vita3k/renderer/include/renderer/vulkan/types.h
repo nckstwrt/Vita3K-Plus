@@ -261,6 +261,10 @@ struct BufferSyncRequest {
     uint32_t row_stride = 0;
     uint32_t row_bytes = 0;
     uint32_t row_count = 0;
+    // the same bytes are in this surface's cached_copy (null: only in the GPU buffer)
+    const ColorSurfaceCacheInfo *cached_in = nullptr;
+    uint32_t generation = 0;
+    uint32_t cached_offset = 0;
 };
 
 // A parallel thread is handling these request and telling other waiting threads
@@ -456,6 +460,9 @@ struct VKContext : public renderer::Context {
         vk::ImageView pre_scene_alt_view = nullptr;
         vk::Format pre_scene_alt_format = vk::Format::eUndefined;
         vk::ComponentMapping pre_scene_alt_mapping{};
+        // VKSurfaceCache::block_clock when the replay began and when each block was last drawn into
+        uint64_t begin_clock = 0;
+        std::array<uint64_t, 16> block_drawn{};
     };
     MacrotileReplay macrotile_replay;
 
