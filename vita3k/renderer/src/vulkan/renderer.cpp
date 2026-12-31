@@ -1170,8 +1170,13 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         if (supported_mapping_methods_mask > 1)
             allocator_info.flags |= vma::AllocatorCreateFlagBits::eBufferDeviceAddress;
 
+#ifdef __ANDROID__
+        // the usual 256 MiB at once hold up the game while the phone is short of memory, and a block only goes back once it is empty
+        allocator_info.preferredLargeHeapBlockSize = MiB(8);
+#else
         if (mem_diag::low_memory_device())
             allocator_info.preferredLargeHeapBlockSize = MiB(64);
+#endif
 
         allocator = vma::createAllocator(allocator_info);
         vkutil::init(allocator);
@@ -1323,6 +1328,11 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
     // Mali keeps an indexed register array in memory
     features.read_indexed_constants_from_buffer = physical_device_properties.vendorID == 0x13B5 && features.enable_memory_mapping;
 
+#ifndef __APPLE__
+    // without pipeline libraries every new pair of shaders is a long wait so as few of them as possible
+    features.literals_in_draw_data = !support_graphics_pipeline_library && !is_adreno_stock;
+#endif
+
 #ifdef __ANDROID__
     if (mapping_method == MappingMethod::NativeBuffer) {
         // dynamically load the symbols
@@ -1414,9 +1424,9 @@ void VKState::log_gpu_configuration(const Config &cfg) {
     LOG_INFO("  FeatureState: use_mask_bit={} support_unknown_format={} support_rgb_attributes={} support_scaled_attribute_formats={}",
         features.use_mask_bit, features.support_unknown_format, features.support_rgb_attributes,
         features.support_scaled_attribute_formats);
-    LOG_INFO("  FeatureState: enable_memory_mapping={} use_texture_viewport={} spirv_shader={} emulate_f16_denormals={} pad_buffer_address_table={} read_indexed_constants_from_buffer={} features_mask=0x{:X}",
+    LOG_INFO("  FeatureState: enable_memory_mapping={} use_texture_viewport={} spirv_shader={} emulate_f16_denormals={} pad_buffer_address_table={} read_indexed_constants_from_buffer={} literals_in_draw_data={} features_mask=0x{:X}",
         features.enable_memory_mapping, features.use_texture_viewport, features.spirv_shader, features.emulate_f16_denormals, features.pad_buffer_address_table,
-        features.read_indexed_constants_from_buffer, get_features_mask());
+        features.read_indexed_constants_from_buffer, features.literals_in_draw_data, get_features_mask());
     LOG_INFO("  derived: should_use_shader_interlock={} should_use_texture_barrier={} programmable_blending={} support_depth_mirror={}",
         features.should_use_shader_interlock(), features.should_use_texture_barrier(),
         features.is_programmable_blending_supported(), features.support_depth_mirror);
@@ -1777,6 +1787,7 @@ uint32_t VKState::get_features_mask() {
             bool emulate_f16_denormals : 1;
             bool pad_buffer_address_table : 1;
             bool read_indexed_constants_from_buffer : 1;
+            bool literals_in_draw_data : 1;
         };
         uint32_t value;
     } features_mask;
@@ -1799,6 +1810,7 @@ uint32_t VKState::get_features_mask() {
     features_mask.emulate_f16_denormals = features.emulate_f16_denormals;
     features_mask.pad_buffer_address_table = features.pad_buffer_address_table;
     features_mask.read_indexed_constants_from_buffer = features.read_indexed_constants_from_buffer;
+    features_mask.literals_in_draw_data = features.literals_in_draw_data;
 
     return features_mask.value;
 }
@@ -1849,13 +1861,16 @@ static void note_page_table_skew(Address address, uint32_t size, uint32_t skew) 
         LOG_INFO_ONCE("[PTSKEW] mapping 0x{:08X} size 0x{:X}: CPU pointer rounded up by 0x{:X} inside its vk::Buffer; get_matching_mapping compensates", address, size, skew);
 }
 
+// Mali shades vertices in groups of four: the ones behind the end of a mesh can hold any bone number and read up to 16 KB past the mapped memory
+static constexpr uint64_t MAPPED_MEMORY_SPARE = KiB(16);
+
 // Page Table mappings that shared one device memory block lost their data on Turnip (Adreno 840) so each mapping gets its own
 static constexpr bool page_table_dedicated_device_memory = true;
 static constexpr vma::AllocationCreateFlags page_table_dedicated_flag = page_table_dedicated_device_memory ? vma::AllocationCreateFlags(vma::AllocationCreateFlagBits::eDedicatedMemory) : vma::AllocationCreateFlags();
 
 bool VKState::map_memory_page_table_fallback(MemState &mem, Ptr<void> address, uint32_t size) {
     constexpr vk::BufferUsageFlags mapped_memory_flags = vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eTransferDst;
-    vkutil::Buffer buffer(size + KiB(4));
+    vkutil::Buffer buffer(size + MAPPED_MEMORY_SPARE);
     constexpr vma::AllocationCreateInfo memory_mapped_alloc = {
         .flags = vma::AllocationCreateFlagBits::eMapped | vma::AllocationCreateFlagBits::eHostAccessRandom | page_table_dedicated_flag,
         .usage = vma::MemoryUsage::eAutoPreferHost,
@@ -1954,7 +1969,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
 
         // if we get there, this means we support the hardware buffer extension
         AHardwareBuffer_Desc buffer_desc{
-            .width = static_cast<uint32_t>(size + KiB(4)),
+            .width = static_cast<uint32_t>(size + MAPPED_MEMORY_SPARE),
             .height = 1,
             .layers = 1,
             .format = AHARDWAREBUFFER_FORMAT_BLOB,
@@ -2032,7 +2047,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
                 }
                 vk::StructureChain<vk::MemoryAllocateInfo, vk::ImportMemoryFdInfoKHR, vk::MemoryAllocateFlagsInfo> alloc_info{
                     vk::MemoryAllocateInfo{
-                        .allocationSize = size + KiB(4),
+                        .allocationSize = size + MAPPED_MEMORY_SPARE,
                         .memoryTypeIndex = static_cast<uint32_t>(mapped_memory_type) },
                     vk::ImportMemoryFdInfoKHR{
                         .handleType = vk::ExternalMemoryHandleTypeFlagBits::eOpaqueFd,
@@ -2045,7 +2060,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
 
             vk::StructureChain<vk::BufferCreateInfo, vk::ExternalMemoryBufferCreateInfoKHR> buffer_info{
                 vk::BufferCreateInfo{
-                    .size = size + KiB(4),
+                    .size = size + MAPPED_MEMORY_SPARE,
                     .usage = mapped_memory_flags,
                     .sharingMode = vk::SharingMode::eExclusive },
                 vk::ExternalMemoryBufferCreateInfoKHR{
@@ -2088,9 +2103,8 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         break;
     }
     case MappingMethod::PageTable: {
-        // add 4 KiB because we can as an easy way to prevent crashes due to memory accesses right after the memory boundary
-        // also make sure later the mapped address is 4K aligned
-        vkutil::Buffer buffer(size + KiB(4));
+        // make sure later the mapped address is 4K aligned
+        vkutil::Buffer buffer(size + MAPPED_MEMORY_SPARE);
         // HostCached is required, not preferred
         constexpr vma::AllocationCreateInfo memory_mapped_alloc = {
             .flags = vma::AllocationCreateFlagBits::eMapped | vma::AllocationCreateFlagBits::eHostAccessRandom | page_table_dedicated_flag,
@@ -2186,7 +2200,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
     }
 
     case MappingMethod::DoubleBuffer: {
-        vkutil::Buffer buffer(size + KiB(4));
+        vkutil::Buffer buffer(size + MAPPED_MEMORY_SPARE);
         constexpr vma::AllocationCreateInfo double_buffer_alloc = {
             .flags = vma::AllocationCreateFlagBits::eHostAccessRandom | vma::AllocationCreateFlagBits::eMapped,
             .usage = vma::MemoryUsage::eAutoPreferHost,
@@ -2705,6 +2719,14 @@ void VKState::report_device_loss(const char *where) {
         }
         for (size_t k = 0; k < ev_kept && k < 32; k++)
             LOG_CRITICAL("[DEVLOSS] eviction -{}: {}", k, eviction_text(ev[(ev_total - 1 - k) % ev.size()]));
+    }
+
+    if (mem && fault_addresses.empty()) {
+        std::shared_lock<std::shared_mutex> lock(mem->external_transition_mutex, std::try_to_lock);
+        if (lock.owns_lock()) {
+            for (const auto &[guest, mapping] : mapped_memories)
+                LOG_CRITICAL("[DEVLOSS] guest memory 0x{:X} size 0x{:X} is at GPU address 0x{:X}", guest, mapping.size, mapping.buffer_address);
+        }
     }
 
     if (mem && !fault_addresses.empty()) {

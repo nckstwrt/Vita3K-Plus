@@ -51,7 +51,9 @@ static bool draw_drops_fragments_beyond_far_plane(const GxmRecordState &record) 
 }
 
 // without the depth clamp the GPU clips at depths 0 and 1
-static NearClip draw_near_clip(const VKState &state, const GxmRecordState &record) {
+NearClip draw_near_clip(const VKState &state, const GxmRecordState &record) {
+    if (state.features.support_clip_distance)
+        return NearClip::FragmentTest;
     if (record.viewport_flat)
         return NearClip::NotNeeded;
     const bool gpu_clips = state.physical_device_features.depthClamp
@@ -720,12 +722,10 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
 
     const bool vertex_stores = shader::emulates_vertex_stores(*context.record.vertex_program_binding->program(), context.state.features);
 
-    if (!context.state.features.support_clip_distance) {
-        const NearClip near_clip = draw_near_clip(context.state, context.record);
-        if (near_clip != context.record.near_clip) {
-            context.record.near_clip = near_clip;
-            context.refresh_pipeline = true;
-        }
+    const NearClip near_clip = draw_near_clip(context.state, context.record);
+    if (near_clip != context.record.near_clip) {
+        context.record.near_clip = near_clip;
+        context.refresh_pipeline = true;
     }
 
     // do we need to check for a pipeline change?
@@ -807,6 +807,9 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         context.curr_vert_ublock.set_texture_count(vert_render_data->texture_count);
         context.curr_frag_ublock.set_texture_count(frag_render_data->texture_count);
     }
+
+    context.curr_vert_ublock.set_literals(vert_render_data->literals);
+    context.curr_frag_ublock.set_literals(frag_render_data->literals);
 
     const bool flat_depth = !context.record.viewport_flat && context.record.z_scale == 0.0f && context.record.z_offset >= 0.0f && context.record.z_offset <= 1.0f;
     const float min_depth = flat_depth ? context.record.z_offset : 0.0f;

@@ -2030,6 +2030,7 @@ EXPORT(int, sceGxmColorSurfaceInit, SceGxmColorSurface *surface, SceGxmColorForm
     surface->colorFormat = colorFormat;
     surface->surfaceType = surfaceType;
     surface->outputRegisterSize = outputRegisterSize;
+    renderer::color_surface_created(*emuenv.renderer, colorFormat, width, height);
 
     SceGxmTextureFormat tex_format;
     if (!gxm::convert_color_format_to_texture_format(colorFormat, tex_format)) {
@@ -2564,7 +2565,19 @@ static void prefetch_first_draw(EmuEnvState &emuenv, const SceGxmContext &contex
             return;
         formats[unit] = format;
     }
-    renderer::prefetch_first_draw(*emuenv.renderer, vertex_program.renderer_binding, fragment, formats.data(), context.scene_color_known ? &context.scene_color_surface : nullptr);
+    const auto stencil_op = [](const GxmStencilState &stencil) {
+        return renderer::GxmStencilStateOp{ stencil.func, stencil.stencil_fail, stencil.depth_fail, stencil.depth_pass };
+    };
+    renderer::GxmRecordState draw;
+    draw.viewport_flat = context.state.viewport.enable != SCE_GXM_VIEWPORT_ENABLED;
+    draw.z_offset = context.state.viewport.offset.z;
+    draw.z_scale = context.state.viewport.scale.z;
+    draw.two_sided = context.state.two_sided;
+    draw.front_depth_func = context.state.front_depth_func;
+    draw.back_depth_func = context.state.back_depth_func;
+    draw.front_stencil_state_op = stencil_op(context.state.front_stencil);
+    draw.back_stencil_state_op = stencil_op(context.state.back_stencil);
+    renderer::prefetch_first_draw(*emuenv.renderer, vertex_program.renderer_binding, fragment, formats.data(), context.scene_color_known ? &context.scene_color_surface : nullptr, draw);
 }
 
 static uint32_t draw_base_vertex(const EmuEnvState &emuenv, const SceGxmProgram &program, const std::vector<SceGxmVertexStream> &streams,
@@ -5399,6 +5412,7 @@ EXPORT(int, sceGxmShaderPatcherDestroy, Ptr<SceGxmShaderPatcher> shaderPatcher) 
     while (!patcher->registered_programs.empty()) {
         const Ptr<SceGxmRegisteredProgram> registration(patcher->registered_programs.back());
         patcher->registered_programs.pop_back();
+        renderer::program_unregistered(*emuenv.renderer, registration.address());
         free_registration_buffers(emuenv, thread_id, patcher->params, *registration.get(emuenv.mem));
         free_callbacked(emuenv, thread_id, patcher, registration);
     }
@@ -5466,6 +5480,7 @@ EXPORT(int, sceGxmShaderPatcherForceUnregisterProgram, SceGxmShaderPatcher *shad
             LOG_INFO("[PROGLIFE] sceGxmShaderPatcherForceUnregisterProgram 0x{:X} freed programs the game still referenced {} time(s) (#{})", programId.address(), live_refs, k);
     }
 
+    renderer::program_unregistered(*emuenv.renderer, programId.address());
     free_registration_buffers(emuenv, thread_id, shaderPatcher->params, *rp);
     forget_registration(*shaderPatcher, programId.address());
     rp->program.reset();
@@ -5559,6 +5574,8 @@ EXPORT(int, sceGxmShaderPatcherRegisterProgram, SceGxmShaderPatcher *shaderPatch
 
     if (program && (program->program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE))
         renderer::stream_snapshot_disable_for_program(programHeader.address(), program->program_flags);
+    if (program)
+        renderer::program_registered(*emuenv.renderer, thread_id, programId->address(), *program);
 
     return 0;
 }
@@ -5657,6 +5674,7 @@ EXPORT(int, sceGxmShaderPatcherUnregisterProgram, SceGxmShaderPatcher *shaderPat
     }
     if (leftover)
         LOG_DEBUG("[PROGLIFE] sceGxmShaderPatcherUnregisterProgram 0x{:X}: {} cached program(s) still alive, dropped from the cache", programId.address(), leftover);
+    renderer::program_unregistered(*emuenv.renderer, programId.address());
     free_registration_buffers(emuenv, thread_id, shaderPatcher->params, *rp);
     forget_registration(*shaderPatcher, programId.address());
     rp->program.reset();

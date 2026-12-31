@@ -207,6 +207,7 @@ struct ShaderProgram {
 
     uint16_t texture_count; // max texture index used by the shader + 1
     TextureInfo textures_used; // textures_used[i] is true if and only if the i-th texture is used by the shader
+    std::vector<uint32_t> literals;
 };
 
 struct FragmentProgram : ShaderProgram {

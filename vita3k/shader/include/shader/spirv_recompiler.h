@@ -18,6 +18,7 @@
 #pragma once
 
 #include <gxm/types.h>
+#include <shader/uniform_block.h>
 #include <shader/usse_program_analyzer.h>
 #include <shader/usse_translator_types.h>
 #include <shader/usse_types.h>
@@ -91,6 +92,11 @@ void convert_gxp_to_glsl_from_filepath(const std::string &shader_filepath_utf8);
 inline bool emulates_vertex_stores(const SceGxmProgram &program, const FeatureState &features) {
     return features.vertex_store_slots > 0 && features.enable_memory_mapping && program.is_vertex()
         && (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) && (program.program_flags & SCE_GXM_PROGRAM_FLAG_OUTPUT_UNDEFINED);
+}
+
+// how many literal values the shader reads from the render info block (0 = they are compiled in)
+inline uint16_t literals_in_draw_data(const SceGxmProgram &program, const FeatureState &features) {
+    return features.literals_in_draw_data && program.literals_count <= MAX_LITERALS ? static_cast<uint16_t>(program.literals_count) : 0;
 }
 
 inline bool uses_depth_mirror(const SceGxmProgram &program, const FeatureState &features) {

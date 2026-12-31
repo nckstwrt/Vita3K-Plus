@@ -129,12 +129,17 @@ void log_memory_snapshot(const char *tag) {
         (oom_adj == LONG_MIN) ? std::string("?") : std::to_string(oom_adj));
 }
 
-bool read_available_memory(uint64_t &available_kib, uint64_t &total_kib) {
+bool read_available_memory(uint64_t &available_kib, uint64_t &total_kib, uint64_t *swap_used_kib) {
     char buf[4096];
     if (!read_small_file("/proc/meminfo", buf, sizeof(buf)))
         return false;
     available_kib = field_value(buf, "MemAvailable");
     total_kib = field_value(buf, "MemTotal");
+    if (swap_used_kib) {
+        const uint64_t swap_total = field_value(buf, "SwapTotal");
+        const uint64_t swap_free = field_value(buf, "SwapFree");
+        *swap_used_kib = swap_total != UINT64_MAX && swap_free <= swap_total ? swap_total - swap_free : 0;
+    }
     return available_kib != UINT64_MAX && total_kib != UINT64_MAX;
 }
 
@@ -153,7 +158,7 @@ namespace mem_diag {
 void log_memory_snapshot(const char *) {
 }
 
-bool read_available_memory(uint64_t &, uint64_t &) {
+bool read_available_memory(uint64_t &, uint64_t &, uint64_t *) {
     return false;
 }
 

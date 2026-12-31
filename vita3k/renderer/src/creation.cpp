@@ -31,6 +31,8 @@
 #include <gxm/functions.h>
 #include <kernel/state.h>
 #include <renderer/functions.h>
+#include <renderer/shaders.h>
+#include <shader/spirv_recompiler.h>
 #include <util/align.h>
 
 #include <chrono>
@@ -343,6 +345,13 @@ COMMAND(handle_memory_unmap_flush) {
     complete_command(renderer, helper, 0);
 }
 
+static std::vector<uint32_t> get_literals(const SceGxmProgram &program, const FeatureState &features) {
+    std::vector<uint32_t> values(shader::literals_in_draw_data(program, features));
+    for (size_t i = 0; i < values.size(); i++)
+        memcpy(&values[i], &program.literals()[i].data, sizeof(uint32_t));
+    return values;
+}
+
 // Client
 bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProgram &program, const SceGxmBlendInfo *blend, GXPPtrMap &gxp_ptr_map, SceGxmOutputRegisterFormat output_format, SceGxmMultisampleMode multisample_mode) {
     switch (state.current_backend) {
@@ -368,7 +377,8 @@ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProg
     }
 
     // Try to hash this shader
-    fp->hash = sha256(&program, program.size);
+    fp->hash = program_hash(program, state.features);
+    fp->literals = get_literals(program, state.features);
     gxp_ptr_map.emplace(fp->hash, &program);
 
     fp->buffer_count = shader::usse::get_uniform_buffer_sizes(program, fp->uniform_buffer_sizes);
@@ -387,9 +397,24 @@ void warm_pipeline(State &state, const std::shared_ptr<ProgramBinding> &vertex, 
         dynamic_cast<vulkan::VKState &>(state).pipeline_cache.warm_program_pair(vertex, fragment);
 }
 
-void prefetch_first_draw(State &state, const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment, const SceGxmTextureFormat *fragment_formats, const SceGxmColorSurface *color_surface) {
+void prefetch_first_draw(State &state, const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment, const SceGxmTextureFormat *fragment_formats, const SceGxmColorSurface *color_surface, const GxmRecordState &draw) {
     if (state.current_backend == Backend::Vulkan)
-        dynamic_cast<vulkan::VKState &>(state).pipeline_cache.prefetch_first_draw(vertex, fragment, fragment_formats, color_surface);
+        dynamic_cast<vulkan::VKState &>(state).pipeline_cache.prefetch_first_draw(vertex, fragment, fragment_formats, color_surface, draw);
+}
+
+void program_registered(State &state, SceUID thread, Address address, const SceGxmProgram &program) {
+    if (state.current_backend == Backend::Vulkan)
+        dynamic_cast<vulkan::VKState &>(state).pipeline_cache.program_registered(thread, address, &program);
+}
+
+void program_unregistered(State &state, Address address) {
+    if (state.current_backend == Backend::Vulkan)
+        dynamic_cast<vulkan::VKState &>(state).pipeline_cache.program_registered(0, address, nullptr);
+}
+
+void color_surface_created(State &state, SceGxmColorFormat format, uint32_t width, uint32_t height) {
+    if (state.current_backend == Backend::Vulkan)
+        dynamic_cast<vulkan::VKState &>(state).pipeline_cache.color_surface_created(format, width, height);
 }
 
 bool create(std::unique_ptr<VertexProgram> &vp, State &state, const SceGxmProgram &program, GXPPtrMap &gxp_ptr_map, const std::vector<SceGxmVertexAttribute> &attributes) {
@@ -408,7 +433,8 @@ bool create(std::unique_ptr<VertexProgram> &vp, State &state, const SceGxmProgra
     }
 
     // Hash this shader
-    vp->hash = sha256(&program, program.size);
+    vp->hash = program_hash(program, state.features);
+    vp->literals = get_literals(program, state.features);
     gxp_ptr_map.emplace(vp->hash, &program);
 
     vp->buffer_count = shader::usse::get_uniform_buffer_sizes(program, vp->uniform_buffer_sizes);

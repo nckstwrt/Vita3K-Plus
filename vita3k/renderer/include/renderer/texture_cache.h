@@ -64,6 +64,7 @@ struct TextureCacheInfo {
     // used for texture importation
     bool is_imported = false;
     bool is_srgb = false;
+    bool as_astc = false;
     // content hash of the palette of a paletted texture
     uint64_t palette_hash = 0;
     uint16_t width = 0;
@@ -202,6 +203,8 @@ public:
     bool support_dxt = false;
     // format for replaced texture, supported mostly by smartphone GPUs
     bool support_astc = false;
+    // for GPUs without DXT support, a quarter of the size of RGBA8
+    bool bc1_as_astc = false;
     // some smartphone GPUs do not support linear filtering on depth surfaces
     bool support_depth_linear_filtering = true;
     // powerVR only

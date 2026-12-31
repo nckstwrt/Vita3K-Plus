@@ -115,14 +115,20 @@ void VKTextureCache::create_image(const vk::ImageCreateInfo &image_info) {
 
     vkutil::Image &image = current_texture->texture;
     vma::AllocationInfo allocation_info;
+    vma::AllocationCreateInfo create_info = vkutil::vma_auto_alloc;
+#ifdef __ANDROID__
+    // the memory of a texture that shares a block only goes back once all the others in it are gone so the large ones get their own
+    if (current_texture->memory_needed >= MiB(1))
+        create_info.flags = vma::AllocationCreateFlagBits::eDedicatedMemory;
+#endif
     try {
-        std::tie(image.image, image.allocation) = state.allocator.createImage(image_info, vkutil::vma_auto_alloc, allocation_info);
+        std::tie(image.image, image.allocation) = state.allocator.createImage(image_info, create_info, allocation_info);
     } catch (const vk::SystemError &) {
         LOG_WARN("Could not allocate a {}x{} {} texture with {} MiB cached of a {} MiB budget: lowering the budget and retrying", image_info.extent.width,
             image_info.extent.height, vk::to_string(image_info.format), cached_bytes / MiB(1), memory_budget / MiB(1));
         recover_texture_memory();
         try {
-            std::tie(image.image, image.allocation) = state.allocator.createImage(image_info, vkutil::vma_auto_alloc, allocation_info);
+            std::tie(image.image, image.allocation) = state.allocator.createImage(image_info, create_info, allocation_info);
         } catch (const vk::SystemError &) {
             LOG_ERROR("Could not allocate a {}x{} {} texture: cached textures hold {} MiB of a {} MiB budget", image_info.extent.width, image_info.extent.height, vk::to_string(image_info.format), cached_bytes / MiB(1), memory_budget / MiB(1));
             throw;
@@ -210,17 +216,21 @@ std::pair<uint32_t, vk::DeviceSize> VKTextureCache::evict_to_budget(const vk::De
 }
 
 uint64_t VKTextureCache::release_idle_textures() {
+    return release_unused_textures(evict_min_age, std::numeric_limits<uint32_t>::max(), "memory trim");
+}
+
+uint64_t VKTextureCache::release_unused_textures(const uint64_t min_age, const uint32_t max_count, const char *why) {
     uint64_t freed = 0;
     uint32_t evicted = 0;
     uint64_t youngest = ~0ull;
     uint64_t oldest = 0;
     batch_in_flight = 0;
-    for (auto *item = texture_queue.head->prev; item != texture_queue.head; item = item->prev) {
+    for (auto *item = texture_queue.head->prev; item != texture_queue.head && evicted < max_count; item = item->prev) {
         TextureCacheInfo &info = item->content;
         TextureCacheEntry &entry = textures[info.index];
         if (&entry == current_texture || !entry.texture.image)
             continue;
-        if (current_frame - info.last_use_frame < evict_min_age)
+        if (current_frame - info.last_use_frame < min_age)
             break;
 
         youngest = std::min(youngest, current_frame - info.last_use_frame);
@@ -229,8 +239,15 @@ uint64_t VKTextureCache::release_idle_textures() {
         evict_entry(info, entry);
         evicted++;
     }
-    log_eviction_batch(*this, "memory trim", evicted, freed, youngest, oldest, false);
+    log_eviction_batch(*this, why, evicted, freed, youngest, oldest, false);
     return freed;
+}
+
+// how many frames ago the last 10 seconds began
+uint64_t VKTextureCache::unused_frames() const {
+    if (seconds_seen < frame_of_second.size())
+        return std::numeric_limits<uint64_t>::max();
+    return std::max(current_frame - frame_of_second[seconds_seen % frame_of_second.size()], evict_min_age);
 }
 
 void VKTextureCache::recover_texture_memory() {
@@ -245,13 +262,25 @@ void VKTextureCache::recover_texture_memory() {
 
 void VKTextureCache::relieve_memory_pressure() {
     const auto now = std::chrono::steady_clock::now();
+    // only a few for each picture, they take time to destroy
+    if (now < swapping_until)
+        release_unused_textures(unused_frames(), 32, "unused while the system swaps");
     if (now < next_memory_check)
         return;
     next_memory_check = now + std::chrono::seconds(1);
     uint64_t available_kib = 0;
     uint64_t total_kib = 0;
-    if (!mem_diag::read_available_memory(available_kib, total_kib))
+    uint64_t swap_kib = 0;
+    if (!mem_diag::read_available_memory(available_kib, total_kib, &swap_kib))
         return;
+
+    frame_of_second[seconds_seen++ % frame_of_second.size()] = current_frame;
+#ifdef __ANDROID__
+    if (seconds_seen > 1 && swap_kib > swap_used_kib + 16 * 1024)
+        swapping_until = now + std::chrono::minutes(1);
+    swap_used_kib = swap_kib;
+#endif
+
     const vk::DeviceSize available = available_kib * 1024;
     const vk::DeviceSize low = std::clamp<vk::DeviceSize>(total_kib * 1024 / 8, MiB(384), MiB(1536));
     if (available < low) {
@@ -536,6 +565,8 @@ bool VKTextureCache::init(const bool hashless_texture_cache, const fs::path &tex
     const vk::FormatProperties astc_support = state.physical_device.getFormatProperties(vk::Format::eAstc4x4SrgbBlock);
     support_astc = static_cast<bool>(astc_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
 
+    bc1_as_astc = !support_dxt && format_supports_sampled_image(vk::Format::eAstc4x4UnormBlock) && format_supports_sampled_image(vk::Format::eAstc4x4SrgbBlock);
+
     // ETC1 is a subset of ETC2 the same check as configure_texture's
     support_etc = format_supports_sampled_image(vk::Format::eEtc2R8G8B8UnormBlock);
 
@@ -639,6 +670,8 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
         vk_format = vk::Format::eR8G8B8A8Unorm;
     if (gxm_texture.gamma_mode)
         vk_format = linear_to_srgb(vk_format);
+    if (current_info->as_astc)
+        vk_format = gxm_texture.gamma_mode ? vk::Format::eAstc4x4SrgbBlock : vk::Format::eAstc4x4UnormBlock;
 
     if (vk_format != vk::Format::eUndefined && !format_supports_sampled_image(vk_format)) {
         vk::Format fallback = texture::translate_format(base_format);

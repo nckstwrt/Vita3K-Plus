@@ -1301,6 +1301,12 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
     const uint16_t uniform_buffer_count = features.enable_memory_mapping ? buffer_count : 0;
     const uint16_t uniform_table_entries = features.enable_memory_mapping ? table_entries : 0;
     const uint16_t uniform_texture_count = features.use_texture_viewport ? texture_count : 0;
+    const uint16_t literal_count = literals_in_draw_data(program, features);
+    spv::Id literals_type = 0;
+    if (literal_count > 0) {
+        literals_type = b.makeArrayType(v4, b.makeUintConstant((literal_count + 3) / 4), 16);
+        b.addDecoration(literals_type, spv::DecorationArrayStride, 16);
+    }
 
     spv_params.buffer_count = uniform_buffer_count;
 
@@ -1313,6 +1319,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
             uniform_composition.push_back(viewport_fields_type);
             uniform_composition.push_back(viewport_fields_type);
         }
+        if (literal_count > 0)
+            uniform_composition.push_back(literals_type);
 
         render_buf_type = b.makeStructType(uniform_composition, "GxmRenderVertBufferBlock");
         b.addDecoration(render_buf_type, spv::DecorationBlock);
@@ -1345,6 +1353,9 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
             ADD_EXT_UNIFORM_MEMBER(viewport_ratio);
             ADD_EXT_UNIFORM_MEMBER(viewport_offset);
         }
+        if (literal_count > 0) {
+            ADD_EXT_UNIFORM_MEMBER(literals);
+        }
 
 #undef ADD_EXT_UNIFORM_MEMBER
 
@@ -1363,6 +1374,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
             uniform_composition.push_back(viewport_fields_type);
             uniform_composition.push_back(viewport_fields_type);
         }
+        if (literal_count > 0)
+            uniform_composition.push_back(literals_type);
 
         render_buf_type = b.makeStructType(uniform_composition, "GxmRenderFragBufferBlock");
 
@@ -1403,6 +1416,9 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         if (uniform_texture_count > 0) {
             ADD_EXT_UNIFORM_MEMBER(viewport_ratio);
             ADD_EXT_UNIFORM_MEMBER(viewport_offset);
+        }
+        if (literal_count > 0) {
+            ADD_EXT_UNIFORM_MEMBER(literals);
         }
 
 #undef ADD_EXT_UNIFORM_MEMBER
@@ -1658,13 +1674,22 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         spv_params.thread_buffer = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, thread_buffer, "thread_buffer");
     }
 
+    int next_literal = 0;
+    spv::Id literal_vec = 0;
+    const auto load_literal = [&]() {
+        const int i = next_literal++;
+        if (i % 4 == 0)
+            literal_vec = b.createLoad(utils::create_access_chain(b, spv::StorageClassUniform, spv_params.render_info_id, { b.makeIntConstant(spv_params.literals_id), b.makeIntConstant(i / 4) }), spv::NoPrecision);
+        return b.createCompositeExtract(literal_vec, f32, i % 4);
+    };
+
     int32_t in_fcount_allocated = 0;
     const bool has_texture_buffer = program.texture_buffer_count > 0;
 
     for (const auto &input : program_input.inputs) {
         std::visit(overloaded{
                        [&](const LiteralInputSource &s) {
-                           literal_pairs.emplace_back(input.offset, b.makeFloatConstant(s.data));
+                           literal_pairs.emplace_back(input.offset, literal_count > 0 ? load_literal() : b.makeFloatConstant(s.data));
                            // Pair sort automatically sort offset for us
                            std::sort(literal_pairs.begin(), literal_pairs.end());
                        },
@@ -1755,6 +1780,16 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         auto create_new_literal_pack = [&]() {
             // Create new literal composite
             spv::Id composite_var;
+            if (literal_count > 0) {
+                composite_var = constituents.size() > 1 ? b.createCompositeConstruct(b.makeVectorType(f32_type, static_cast<int>(constituents.size())), constituents) : constituents[0];
+                const Operand dest{
+                    .num = static_cast<uint16_t>(composite_base),
+                    .bank = RegisterBank::SECATTR,
+                    .type = DataType::F32,
+                };
+                utils::store(b, spv_params, utils, features, dest, composite_var, static_cast<uint8_t>((1 << constituents.size()) - 1), 0);
+                return;
+            }
             if (constituents.size() > 1) {
                 composite_var = b.makeCompositeConstant(b.makeVectorType(f32_type, static_cast<int>(constituents.size())),
                     constituents);

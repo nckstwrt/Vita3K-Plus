@@ -17,6 +17,9 @@
 
 #include <renderer/vulkan/pipeline_cache.h>
 
+#include <renderer/vulkan/prepared_shaders.h>
+#include <renderer/vulkan/registered_pairs.h>
+
 #include <renderer/functions.h>
 #include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
@@ -39,8 +42,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -51,6 +56,7 @@
 #include <SDL3/SDL_cpuinfo.h>
 
 #if defined(__linux__)
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -84,6 +90,184 @@ uint64_t warm_pair_key(const Sha256Hash &vertex, const Sha256Hash &fragment, Sce
     return XXH3_64bits(data.data(), data.size());
 }
 
+// signature: of the texture formats the fragment shader was translated for, 0 for the cached shader
+uint64_t build_ahead_key(uint64_t pair, uint64_t draw_state, uint64_t signature) {
+    const std::array<uint64_t, 3> parts{ pair, draw_state, signature };
+    return XXH3_64bits(parts.data(), sizeof(parts));
+}
+
+#if defined(__linux__)
+// a little core compiles a pipeline 2 to 5 times slower than a fast one
+struct CompileCores {
+    cpu_set_t fast;
+    cpu_set_t all;
+    bool enough_fast = false;
+
+    CompileCores() {
+        CPU_ZERO(&fast);
+        CPU_ZERO(&all);
+        std::vector<int> capacities(std::clamp<long>(sysconf(_SC_NPROCESSORS_CONF), 1, CPU_SETSIZE));
+        for (size_t cpu = 0; cpu < capacities.size(); cpu++) {
+            CPU_SET(cpu, &all);
+            std::ifstream(fmt::format("/sys/devices/system/cpu/cpu{}/cpu_capacity", cpu)) >> capacities[cpu];
+        }
+        const int fastest = *std::max_element(capacities.begin(), capacities.end());
+        for (size_t cpu = 0; cpu < capacities.size(); cpu++)
+            if (capacities[cpu] * 2 > fastest)
+                CPU_SET(cpu, &fast);
+        enough_fast = CPU_COUNT(&fast) >= 4;
+    }
+};
+#endif
+
+int current_thread() {
+#if defined(__linux__)
+    return static_cast<int>(syscall(SYS_gettid));
+#else
+    return 0;
+#endif
+}
+
+int current_nice() {
+#if defined(__linux__)
+    return getpriority(PRIO_PROCESS, 0);
+#else
+    return 0;
+#endif
+}
+
+#if defined(__linux__)
+const CompileCores &compile_cores() {
+    static const CompileCores cores;
+    return cores;
+}
+#endif
+
+#if defined(__linux__)
+void place_thread(int thread, int nice, bool fast_cores) {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(thread), nice);
+    if (compile_cores().enough_fast)
+        sched_setaffinity(thread, sizeof(cpu_set_t), fast_cores ? &compile_cores().fast : &compile_cores().all);
+}
+
+// The Mali driver does most of a compile in a thread of its own, which it starts with the first one.
+// That thread follows the most urgent of the running compiles.
+class DriverCompileThread {
+public:
+    void restart(int nice, bool is_mali) {
+        std::lock_guard<std::mutex> guard(mutex);
+        normal = { nice, false };
+        placed.reset();
+        running.clear();
+        threads.clear();
+        searches_left = is_mali ? 16 : 0;
+    }
+    void started(int thread, int nice, bool fast_cores) {
+        std::lock_guard<std::mutex> guard(mutex);
+        running[thread] = { nice, fast_cores };
+        place();
+    }
+    void finished(int thread) {
+        std::lock_guard<std::mutex> guard(mutex);
+        running.erase(thread);
+        if (searches_left > 0) {
+            searches_left--;
+            find();
+        }
+        place();
+    }
+
+private:
+    struct Placement {
+        int nice = 0;
+        bool fast_cores = false;
+        bool operator==(const Placement &) const = default;
+    };
+
+    void find() {
+        boost::system::error_code error;
+        std::set<int> found;
+        for (fs::directory_iterator task("/proc/self/task", error), end; !error && task != end; task.increment(error)) {
+            std::string name;
+            if (fs::ifstream(task->path() / "comm") >> name && name == "mali-compiler")
+                found.insert(std::stoi(task->path().filename().string()));
+        }
+        if (found != threads) {
+            threads = std::move(found);
+            placed.reset();
+        }
+    }
+    void place() {
+        Placement wanted = normal;
+        if (!running.empty()) {
+            wanted = running.begin()->second;
+            for (const auto &[thread, placement] : running) {
+                wanted.nice = std::min(wanted.nice, placement.nice);
+                wanted.fast_cores |= placement.fast_cores;
+            }
+        }
+        if (placed == wanted)
+            return;
+        placed = wanted;
+        for (const int thread : threads)
+            place_thread(thread, wanted.nice, wanted.fast_cores);
+    }
+
+    std::mutex mutex;
+    std::unordered_map<int, Placement> running;
+    std::set<int> threads;
+    Placement normal;
+    std::optional<Placement> placed;
+    int searches_left = 0;
+};
+DriverCompileThread driver_compile_thread;
+#endif
+
+// driver_nice: for the part the driver does in its own thread
+void set_compile_urgency([[maybe_unused]] int thread, [[maybe_unused]] int nice, [[maybe_unused]] bool urgent, [[maybe_unused]] int driver_nice) {
+#if defined(__linux__)
+    place_thread(thread, nice, urgent);
+    driver_compile_thread.started(thread, driver_nice, urgent);
+#endif
+}
+
+void compile_finished([[maybe_unused]] int thread) {
+#if defined(__linux__)
+    driver_compile_thread.finished(thread);
+#endif
+}
+
+class OnFastCores {
+public:
+    explicit OnFastCores([[maybe_unused]] bool wanted) {
+#if defined(__linux__)
+        if (!wanted)
+            return;
+        thread = current_thread();
+        driver_compile_thread.started(thread, current_nice(), true);
+        moved = compile_cores().enough_fast && sched_getaffinity(0, sizeof(cpu_set_t), &before) == 0
+            && sched_setaffinity(0, sizeof(cpu_set_t), &compile_cores().fast) == 0;
+#endif
+    }
+    ~OnFastCores() {
+#if defined(__linux__)
+        if (moved)
+            sched_setaffinity(0, sizeof(cpu_set_t), &before);
+        if (thread)
+            driver_compile_thread.finished(thread);
+#endif
+    }
+    OnFastCores(const OnFastCores &) = delete;
+    OnFastCores &operator=(const OnFastCores &) = delete;
+
+private:
+#if defined(__linux__)
+    cpu_set_t before;
+    bool moved = false;
+    int thread = 0;
+#endif
+};
+
 bool is_pipeline_handle(vk::Pipeline pipeline) {
     const uint64_t value = std::bit_cast<uint64_t>(pipeline);
     return value != 0 && value != ~0ULL && value != ~1ULL;
@@ -114,7 +298,8 @@ private:
 const char *const part_names[] = { "vertex input", "vertex", "fragment", "colour output" };
 
 uint32_t texture_class(SceGxmTextureFormat format) {
-    return (static_cast<uint32_t>(shader::get_texture_component_type(format)) << 8) | shader::get_texture_component_count(format);
+    const uint32_t x8u24 = gxm::get_base_format(format) == SCE_GXM_TEXTURE_BASE_FORMAT_X8U24 ? 1 : 0;
+    return (x8u24 << 16) | (static_cast<uint32_t>(shader::get_texture_component_type(format)) << 8) | shader::get_texture_component_count(format);
 }
 
 const SceGxmTextureFormat four_channel_u8 = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
@@ -153,6 +338,8 @@ static uint64_t hash_pipeline_record(const GxmRecordState &record) {
     zero(record.back_side_fragment_program_mode);
     if (record.two_sided != SCE_GXM_TWO_SIDED_ENABLED)
         zero(record.back_stencil_state_op);
+    if (record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED)
+        zero(record.fragment_program_hash);
     return XXH3_64bits(block, record_pipeline_len);
 }
 
@@ -171,6 +358,7 @@ struct CompileRequest {
     bool has_casts;
     bool link = false;
     uint64_t key = 0;
+    std::array<uint64_t, 2> ahead_keys{};
 
     // the content of the record useful for the pipeline creation
     alignas(8) uint8_t record_data[record_pipeline_len];
@@ -234,6 +422,7 @@ struct PipelineCache::WarmRequest {
         FIRST_DRAW,
         ANALYSE,
         VERSION,
+        REGISTERED,
         CACHE_FILE,
     };
     Kind kind = PAIR;
@@ -244,21 +433,35 @@ struct PipelineCache::WarmRequest {
     uint32_t color_format = 0;
     bool color_gamma = false;
     bool color_data = false;
+    bool near_clip_test = true;
     std::array<SceGxmTextureFormat, SCE_GXM_MAX_TEXTURE_UNITS> formats{};
     WarmState warm_state{};
     Sha256Hash shader_key{};
     // CACHE_FILE: the program and the hints of the draw
     std::vector<uint8_t> gxp;
-    Sha256Hash fragment_hash{};
+    Sha256Hash base_hash{};
     bool maskupdate = false;
     shader::Hints hints{};
     std::vector<SceGxmVertexAttribute> attributes;
 };
 
+namespace {
+int64_t steady_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// what the driver took for the last pipeline this thread compiled
+thread_local double compile_driver_ms = 0;
+} // namespace
+
 PipelineCache::PipelineCache(VKState &state)
     : state(state)
+    , registered_pairs(std::make_unique<RegisteredPairs>())
+    , prepared(std::make_unique<PreparedShaders>())
     , pipeline_compile_queue_token(pipeline_compile_queue) {
 }
+
+PipelineCache::~PipelineCache() = default;
 
 void PipelineCache::init(bool support_rasterized_order_access) {
     vk::PipelineCacheCreateInfo pipeline_info{};
@@ -480,10 +683,16 @@ void PipelineCache::init(bool support_rasterized_order_access) {
     if (state.features.support_shader_interlock)
         warm_interlock_render_pass = retrieve_render_pass(vk::Format::eR8G8B8A8Unorm, true, true, true, false, true);
     // they compile what the game has just created before its first draw needs it (as many as the CPU allows)
-    const int warm_thread_count = std::clamp(nb_logical_threads - 2, 2, 16);
-    warm_threads.reserve(warm_thread_count);
-    for (int i = 0; i < warm_thread_count; i++)
-        warm_threads.emplace_back(&PipelineCache::warm_thread, this, std::ref(*state.mem));
+    // whole pipelines take long to compile: only a few threads guess, the others wait for the first draws
+    normal_nice = current_nice();
+#if defined(__linux__)
+    driver_compile_thread.restart(normal_nice, state.physical_device_properties.vendorID == 0x13B5);
+#endif
+    const int warm_thread_count = use_pipeline_libraries ? std::clamp(nb_logical_threads - 2, 2, 16) : 2;
+    const int first_draw_thread_count = use_pipeline_libraries ? 0 : std::clamp((nb_logical_threads - 2) / 2, 1, 4);
+    warm_threads.reserve(warm_thread_count + first_draw_thread_count);
+    for (int i = 0; i < warm_thread_count + first_draw_thread_count; i++)
+        warm_threads.emplace_back(&PipelineCache::warm_thread, this, std::ref(*state.mem), i >= warm_thread_count);
     warm_enabled = true;
 
     if (use_pipeline_libraries) {
@@ -491,7 +700,21 @@ void PipelineCache::init(bool support_rasterized_order_access) {
         LOG_INFO("Pipelines are linked from parts compiled once each (graphics pipeline libraries, fast linking {}, cull and depth/stencil state {}), {} warm threads",
             state.graphics_pipeline_library_fast_linking ? "supported" : "not supported", state.dynamic_depth_stencil ? "set at the draw" : "built into the parts", warm_thread_count);
     } else {
-        LOG_INFO("Pipelines are compiled whole: the driver has no graphics pipeline libraries, {} warm threads", warm_thread_count);
+        LOG_INFO("Pipelines are compiled whole: the driver has no graphics pipeline libraries, {} warm threads and {} for first draws", warm_thread_count, first_draw_thread_count);
+#ifndef __APPLE__ // MoltenVK's cache holds no compiled shaders
+        // the stock Adreno compiler can crash on a shader so it only gets those that are drawn
+        if (!state.is_adreno_stock) {
+            // half the cores, the game needs the others, and at most one per GB of memory: the driver needs some for every pipeline in the works
+            const int registered_thread_count = std::clamp(std::min(nb_logical_threads / 2, SDL_GetSystemRAM() / 1000), 1, 7);
+            registered_threads_for_draws = std::max(nb_logical_threads - first_draw_thread_count, 1);
+            registered_pairs->set_default_state({ .near_clip_test = state.features.support_clip_distance });
+            registered_stopping = false;
+            for (int i = 0; i < registered_thread_count; i++)
+                registered_threads.emplace_back(&PipelineCache::registered_thread, this, std::ref(*state.mem), i);
+            build_registered = true;
+            LOG_INFO("Shaders are built when the game registers them: {} threads while it loads, 1 later", registered_thread_count);
+        }
+#endif
     }
 }
 
@@ -707,6 +930,7 @@ void PipelineCache::write_pipeline_cache(const std::vector<uint64_t> &keys) {
 
 void PipelineCache::cleanup() {
     stop_warm_threads();
+    stop_registered_threads();
     stop_optimize_thread();
     wait_for_background_save();
     warm_render_pass = nullptr;
@@ -715,6 +939,8 @@ void PipelineCache::cleanup() {
         std::lock_guard<std::mutex> guard(warm_mutex);
         warm_pairs_requested.clear();
         pairs_drawn.clear();
+        builds_ahead.clear();
+        built_ahead.clear();
         warm_states.clear();
         warm_record.clear();
     }
@@ -1590,7 +1816,6 @@ void PipelineCache::compiler_thread(MemState &mem) {
     setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
 #endif
     moodycamel::ConsumerToken consumer_token(pipeline_compile_queue);
-    const vk::Pipeline pipeline_compiling = std::bit_cast<vk::Pipeline, uint64_t>(~0ULL);
 
     // just a single loop, waiting for a pipeline compile request and compiling it
     CompileRequest *request;
@@ -1611,32 +1836,41 @@ void PipelineCache::compiler_thread(MemState &mem) {
             continue;
         }
 
-        if (request->link && *request->pipeline != pipeline_compiling) {
-            delete request;
-            continue;
-        }
-
-        vk::Pipeline pipeline;
-        if (request->link)
-            pipeline = link_pipeline(request->key, request->type, request->render_pass, *request->vertex_program_binding, *request->fragment_program_binding, *request->get_record(), request->has_color_surface_data, request->hints, request->has_casts, mem);
-        if (!pipeline)
-            pipeline = compile_pipeline(request->type, request->render_pass, *request->vertex_program_binding, *request->fragment_program_binding, *request->get_record(), request->has_color_surface_data, request->hints, request->has_casts, mem);
-        if (request->link && *request->pipeline != pipeline_compiling) {
-            if (pipeline)
-                state.device.destroy(pipeline);
-        } else {
-            // mark a refused pipeline as failed rather than leaving it null which would make every
-            // later draw queue the same doomed compilation again
-            *request->pipeline = pipeline ? pipeline : std::bit_cast<vk::Pipeline, uint64_t>(~1ULL);
-
-            const auto time_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-            next_pipeline_cache_save = time_s + pipeline_cache_save_delay;
-
-            state.shaders_count_compiled++;
-        }
-
-        delete request;
+        compile_queued(request, mem);
     }
+}
+
+void PipelineCache::compile_queued(CompileRequest *request, MemState &mem) {
+    const vk::Pipeline pipeline_compiling = std::bit_cast<vk::Pipeline, uint64_t>(~0ULL);
+
+    if (request->link && *request->pipeline != pipeline_compiling) {
+        delete request;
+        return;
+    }
+
+    wait_for_build_ahead(request->ahead_keys, false);
+    vk::Pipeline pipeline;
+    if (request->link)
+        pipeline = link_pipeline(request->key, request->type, request->render_pass, *request->vertex_program_binding, *request->fragment_program_binding, *request->get_record(), request->has_color_surface_data, request->hints, request->has_casts, mem);
+    if (!pipeline)
+        pipeline = build_from_registration(request->ahead_keys[0], request->type, request->render_pass, *request->vertex_program_binding, *request->fragment_program_binding, *request->get_record(), request->has_color_surface_data, request->hints, request->has_casts, mem, true);
+    if (!pipeline)
+        pipeline = compile_pipeline(request->type, request->render_pass, *request->vertex_program_binding, *request->fragment_program_binding, *request->get_record(), request->has_color_surface_data, request->hints, request->has_casts, mem);
+    if (request->link && *request->pipeline != pipeline_compiling) {
+        if (pipeline)
+            state.device.destroy(pipeline);
+    } else {
+        // mark a refused pipeline as failed rather than leaving it null which would make every
+        // later draw queue the same doomed compilation again
+        *request->pipeline = pipeline ? pipeline : std::bit_cast<vk::Pipeline, uint64_t>(~1ULL);
+
+        const auto time_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        next_pipeline_cache_save = time_s + pipeline_cache_save_delay;
+
+        state.shaders_count_compiled++;
+    }
+
+    delete request;
 }
 
 static vk::PipelineColorBlendAttachmentState one_channel_blending(vk::PipelineColorBlendAttachmentState blending, const SceGxmColorFormat format) {
@@ -1659,7 +1893,7 @@ static vk::PipelineColorBlendAttachmentState one_channel_blending(vk::PipelineCo
     return blending;
 }
 
-bool PipelineCache::build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveType type, vk::RenderPass render_pass, const ProgramBinding &vertex_program_binding, const ProgramBinding &fragment_program_binding, const GxmRecordState &record, bool has_color_surface_data, const shader::Hints &hints, bool has_casts, MemState &mem, bool cache_only, bool retrieve_modules) {
+bool PipelineCache::build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveType type, vk::RenderPass render_pass, const ProgramBinding &vertex_program_binding, const ProgramBinding &fragment_program_binding, const GxmRecordState &record, bool has_color_surface_data, const shader::Hints &hints, bool has_casts, MemState &mem, bool cache_only, bool retrieve_modules, const BuildWith &with) {
     const VertexProgram &vertex_program = *vertex_program_binding.vertex_program;
     const SceGxmProgram *gxm_fragment_shader = fragment_program_binding.program();
     const VKFragmentProgram &fragment_program = *reinterpret_cast<VKFragmentProgram *>(
@@ -1692,10 +1926,21 @@ bool PipelineCache::build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveTy
     const vk::SpecializationInfo *fragment_spec = parts.vertex_stores ? nullptr : fragment_spec_info(gxm_fragment_shader, record.is_gamma_corrected, has_casts, state.features, record.near_clip);
 
     if (retrieve_modules) {
-        const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(parts.vertex_gxp, vertex_program.hash, true, parts.maskupdate, mem, hints, false, false, cache_only);
-        const vk::PipelineShaderStageCreateInfo fragment_shader = parts.vertex_stores
-            ? vk::PipelineShaderStageCreateInfo{ .stage = vk::ShaderStageFlagBits::eFragment, .module = vertex_store_fragment_module, .pName = "main_fs" }
-            : retrieve_shader(gxm_fragment_shader, fragment_program.hash, false, parts.maskupdate, mem, parts.fragment_hints, record.is_gamma_corrected, has_casts, cache_only);
+        const bool ready_only = cache_only && !with.translate;
+        // the shaders another thread has translated for this draw
+        if (!use_pipeline_libraries && !parts.vertex_stores) {
+            std::string suffix;
+            if (!with.vertex && build_registered)
+                adopt_version_code(shader_cache_key(parts.vertex_gxp, vertex_program.hash, true, hints, state.features, suffix), 0, parts, true);
+            if (!with.fragment)
+                adopt_version_code(shader_cache_key(gxm_fragment_shader, fragment_program.hash, false, parts.fragment_hints, state.features, suffix), full_signature(parts.fragment_textures_used, parts.fragment_hints.fragment_textures), parts);
+        }
+        const vk::PipelineShaderStageCreateInfo vertex_shader = with.vertex
+            ? vk::PipelineShaderStageCreateInfo{ .stage = vk::ShaderStageFlagBits::eVertex, .module = with.vertex, .pName = "main_vs" }
+            : retrieve_shader(parts.vertex_gxp, vertex_program.hash, true, parts.maskupdate, mem, hints, false, false, ready_only);
+        const vk::PipelineShaderStageCreateInfo fragment_shader = parts.vertex_stores || with.fragment || with.vertex
+            ? vk::PipelineShaderStageCreateInfo{ .stage = vk::ShaderStageFlagBits::eFragment, .module = parts.vertex_stores ? vertex_store_fragment_module : with.fragment, .pName = "main_fs" }
+            : retrieve_shader(gxm_fragment_shader, fragment_program.hash, false, parts.maskupdate, mem, parts.fragment_hints, record.is_gamma_corrected, has_casts, ready_only);
         if (cache_only && (!vertex_shader.module || !fragment_shader.module))
             return false;
         parts.shader_stages = { vertex_shader, fragment_shader };
@@ -1782,8 +2027,9 @@ bool PipelineCache::build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveTy
     parts.color_blending.pAttachments = blend_attachments.data();
 
     parts.vertex_texture_count = vertex_program.texture_count;
-    parts.fragment_texture_count = fragment_program.texture_count;
-    parts.layout = pipeline_layouts[vertex_program.texture_count][fragment_program.texture_count];
+    // the set of the pixel program's textures is the last one: draws may bind one the pipeline does not know
+    parts.fragment_texture_count = parts.is_fragment_disabled || parts.vertex_stores ? 0 : fragment_program.texture_count;
+    parts.layout = pipeline_layouts[vertex_program.texture_count][parts.fragment_texture_count];
 
     // all of these can be changed at any time using the vita graphics api (like opengl)
     // Because each one can take a lot of different values, it's better to set them as dynamic
@@ -1811,10 +2057,12 @@ bool PipelineCache::build_pipeline_parts(PipelineParts &parts, SceGxmPrimitiveTy
     return true;
 }
 
-vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const ProgramBinding &vertex_program_binding, const ProgramBinding &fragment_program_binding, const GxmRecordState &record, bool has_color_surface_data, const shader::Hints &hints, bool has_casts, MemState &mem, bool cache_only) try {
+vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const ProgramBinding &vertex_program_binding, const ProgramBinding &fragment_program_binding, const GxmRecordState &record, bool has_color_surface_data, const shader::Hints &hints, bool has_casts, MemState &mem, bool cache_only, const BuildWith &with) try {
     PipelineParts parts;
-    if (!build_pipeline_parts(parts, type, render_pass, vertex_program_binding, fragment_program_binding, record, has_color_surface_data, hints, has_casts, mem, cache_only, true))
+    compile_driver_ms = 0;
+    if (!build_pipeline_parts(parts, type, render_pass, vertex_program_binding, fragment_program_binding, record, has_color_surface_data, hints, has_casts, mem, cache_only, true, with))
         return nullptr;
+    const int64_t driver_start = steady_us();
     const VertexProgram &vertex_program = *vertex_program_binding.vertex_program;
     const VKFragmentProgram &fragment_program = *reinterpret_cast<VKFragmentProgram *>(
         fragment_program_binding.fragment_program.get());
@@ -1863,7 +2111,8 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
     if (cache_only)
         pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
     try {
-        const auto result = state.device.createGraphicsPipeline(pipeline_cache, pipeline_info);
+        const auto result = state.device.createGraphicsPipeline(with.cache ? with.cache : pipeline_cache, pipeline_info);
+        compile_driver_ms = (steady_us() - driver_start) / 1000.0;
         if (result.result == vk::Result::ePipelineCompileRequiredEXT)
             // not in the driver cache
             return nullptr;
@@ -2415,10 +2664,23 @@ void PipelineCache::note_draw_record(const GxmRecordState &record) {
     }
 }
 
+// the notice on the screen counts the shaders a picture had to wait for, and those it was drawn without
+static void count_if_held_up(State &state, int64_t start_us) {
+    if (steady_us() - start_us >= 5000)
+        state.shaders_count_compiled++;
+}
+
 vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiveType &type, bool consider_for_async, MemState &mem, bool vertex_store_pass) {
     const GxmRecordState &record = context.record;
     if (use_pipeline_libraries)
         apply_optimized_pipelines();
+    if (counted_frame != state.frame_timestamp) {
+        pipelines_in_picture = counted_pipelines;
+        last_picture_ms = steady_ms();
+        counted_frame = state.frame_timestamp;
+        counted_pipelines = 0;
+    }
+    counted_pipelines++;
     uint64_t key = hash_pipeline_record(record);
     uint64_t raw_key = XXH3_64bits(&record, record_pipeline_len);
 
@@ -2426,7 +2688,13 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     const std::shared_ptr<ProgramBinding> &fragment_program_binding = record.fragment_program_binding;
     const VKFragmentProgram &fragment_program = *reinterpret_cast<VKFragmentProgram *>(
         fragment_program_binding->fragment_program.get());
-    key ^= fragment_program.blending_hash;
+    const SceGxmProgram *key_fragment_gxp = fragment_program_binding->program();
+    // without its pixel shader a draw takes only the render pass from the pixel program
+    const bool no_pixel_shader = record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED;
+    if (!no_pixel_shader)
+        key ^= fragment_program.blending_hash;
+    else if (key_fragment_gxp->is_frag_color_used())
+        key ^= 0x94D049BB133111EBull;
     raw_key ^= fragment_program.blending_hash;
 
     // add the hash of the attribute and stream layout
@@ -2439,13 +2707,13 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     raw_key ^= static_cast<uint64_t>(type);
 
     uint64_t variant_bits = 0;
-    const SceGxmProgram *key_fragment_gxp = fragment_program_binding->program();
     if (key_fragment_gxp && key_fragment_gxp->is_native_color() && fragment_program.output_register_format != SCE_GXM_OUTPUT_REGISTER_FORMAT_DECLARED)
         variant_bits |= static_cast<uint64_t>(fragment_program.output_register_format) << 56;
     const int key_one_channel = gxm::one_channel_source_component(record.color_surface.colorFormat);
     if (key_one_channel > 0)
         variant_bits |= static_cast<uint64_t>(key_one_channel) << 48;
-    key ^= variant_bits;
+    if (!no_pixel_shader)
+        key ^= variant_bits;
     raw_key ^= variant_bits;
     if (vertex_store_pass) {
         key ^= 0x9E3779B97F4A7C15ull;
@@ -2455,7 +2723,8 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     const uint32_t cast_units = context.curr_frag_ublock.cast_sampler_bits | context.curr_frag_ublock.cast_phase_bits | context.curr_frag_ublock.raw_cast_bits;
     const bool has_casts = (cast_units & fragment_program_binding->fragment_program->textures_used.to_ulong()) != 0;
     if (has_casts) {
-        key ^= 0xC2B2AE3D27D4EB4Full;
+        if (!no_pixel_shader)
+            key ^= 0xC2B2AE3D27D4EB4Full;
         raw_key ^= 0xC2B2AE3D27D4EB4Full;
     }
 
@@ -2508,6 +2777,9 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         .color_format = static_cast<uint32_t>(record.color_surface.colorFormat),
         .raw = state.features.preserve_f16_nan_as_u16 && !use_shader_interlock && record.color_base_format == SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16 && static_cast<bool>(record.color_surface.data),
         .casts = has_casts,
+        // the parts of a linked pipeline follow warm_record instead
+        .near_clip_test = use_pipeline_libraries || record.near_clip == NearClip::FragmentTest,
+        .gamma = !use_pipeline_libraries && record.is_gamma_corrected,
         .render_pass = context.current_render_pass,
         .interlock_render_pass = context.current_shader_interlock_pass,
     };
@@ -2524,6 +2796,11 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     context.shader_hints.output_register_format = fragment_program_binding->fragment_program
         ? fragment_program_binding->fragment_program->output_register_format
         : SCE_GXM_OUTPUT_REGISTER_FORMAT_DECLARED;
+    // what a warm thread may be building for this draw right now
+    std::array<uint64_t, 2> ahead_keys{};
+    if (!use_pipeline_libraries && !vertex_store_pass && record.front_side_fragment_program_mode != SCE_GXM_FRAGMENT_PROGRAM_DISABLED)
+        ahead_keys = { build_ahead_key(draw_pair, draw_state.key(), 0),
+            build_ahead_key(draw_pair, draw_state.key(), full_signature(static_cast<uint32_t>(fragment_program.textures_used.to_ulong()), context.shader_hints.fragment_textures)) };
     // a native-colour program's register format has to agree with the surface it is drawn to
     if (gxm::LOG_FRAGOUT && context.shader_hints.output_register_format != SCE_GXM_OUTPUT_REGISTER_FORMAT_DECLARED) {
         static std::mutex fragout_mutex;
@@ -2594,6 +2871,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
             note_draw_record(record);
             return nullptr;
         }
+        const int64_t draw_start = steady_us();
         vk::Pipeline result = link_pipeline(key, type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem);
         if (!result)
             result = compile_pipeline(type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem);
@@ -2605,8 +2883,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
                 state.device.destroy(result);
             result = it->second == pipeline_failed ? vk::Pipeline() : it->second;
         } else {
-            if (!already_in_cache)
-                state.shaders_count_compiled++;
+            count_if_held_up(state, draw_start);
             it->second = result ? result : pipeline_failed;
         }
         return result;
@@ -2615,11 +2892,14 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     if (compile_pipeline_async && support_cache_only_creation) {
         // the driver can already hold this pipeline, for example the same shaders with other render state, and then
         // hands it over without compiling
-        const vk::Pipeline probed = compile_pipeline(type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem, true);
+        const int64_t draw_start = steady_us();
+        vk::Pipeline probed = build_from_registration(ahead_keys[0], type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem, false);
+        if (!probed)
+            probed = compile_pipeline(type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem, true);
         if (probed) {
             last_new_pipeline_ms = steady_ms();
             next_pipeline_cache_save = now_s() + pipeline_cache_save_delay;
-            state.shaders_count_compiled++;
+            count_if_held_up(state, draw_start);
             it->second = probed;
             return probed;
         }
@@ -2636,25 +2916,35 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
             .fragment_program_binding = fragment_program_binding,
             .has_color_surface_data = static_cast<bool>(record.color_surface.data),
             .hints = context.shader_hints,
-            .has_casts = has_casts
+            .has_casts = has_casts,
+            .ahead_keys = ahead_keys
         };
         memcpy(request->record_data, &record, record_pipeline_len);
         it->second = pipeline_compiling;
 
         pipeline_compile_queue.enqueue(pipeline_compile_queue_token, request);
+        if (build_registered)
+            wake_registered_threads();
         last_new_pipeline_ms = steady_ms();
 
         return nullptr;
     } else {
         // can't wait, compile it right now
-        vk::Pipeline result = compile_pipeline(type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem);
+        const int64_t draw_start = steady_us();
+        wait_for_build_ahead(ahead_keys, true);
+        vk::Pipeline result = build_from_registration(ahead_keys[0], type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem, true);
+        if (!result && !use_pipeline_libraries && support_cache_only_creation)
+            result = compile_pipeline(type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem, true);
+        if (!result) {
+            const OnFastCores on_fast_cores(!use_pipeline_libraries);
+            result = compile_pipeline(type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem);
+        }
         last_new_pipeline_ms = steady_ms();
 
         const auto time_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         next_pipeline_cache_save = time_s + pipeline_cache_save_delay;
 
-        if (!already_in_cache)
-            state.shaders_count_compiled++;
+        count_if_held_up(state, draw_start);
 
         it->second = result ? result : pipeline_failed;
 
@@ -2720,12 +3010,13 @@ void PipelineCache::queue_warm(moodycamel::ConcurrentQueue<WarmRequest *> &queue
         return;
     }
     queue.enqueue(request);
-    warm_signal.enqueue(0);
+    (&queue == &warm_first_draws && !use_pipeline_libraries ? first_draw_signal : warm_signal).enqueue(0);
+    if (&queue == &warm_first_draws && build_registered && first_draws_queued())
+        wake_registered_threads();
 }
 
-void PipelineCache::prefetch_first_draw(const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment, const SceGxmTextureFormat *fragment_formats, const SceGxmColorSurface *color_surface) {
-    // ahead of a draw only parts can be built: a whole pipeline also depends on the draw state
-    if (!use_pipeline_libraries || !warm_enabled || !vertex || !fragment || !vertex->vertex_program || !fragment->fragment_program || fragment->is_maskupdate)
+void PipelineCache::prefetch_first_draw(const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment, const SceGxmTextureFormat *fragment_formats, const SceGxmColorSurface *color_surface, const GxmRecordState &draw) {
+    if (!warm_enabled || !vertex || !fragment || !vertex->vertex_program || !fragment->fragment_program || fragment->is_maskupdate)
         return;
     const uint64_t pair = warm_pair_key(vertex->vertex_program->hash, fragment->fragment_program->hash, fragment->fragment_program->output_register_format);
     {
@@ -2746,23 +3037,39 @@ void PipelineCache::prefetch_first_draw(const std::shared_ptr<ProgramBinding> &v
         request->color_gamma = color_surface->gamma != 0;
         request->color_data = color_surface->data.address() != 0;
     }
+    request->near_clip_test = draw_near_clip(state, draw) == NearClip::FragmentTest;
     queue_warm(warm_first_draws, request);
 }
 
-void PipelineCache::warm_thread(MemState &mem) {
+void PipelineCache::warm_thread(MemState &mem, bool first_draws) {
+    const int thread = current_thread();
+    const int draw_nice = current_nice();
 #if defined(__linux__)
     setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
 #endif
     while (true) {
         uint8_t token = 0;
-        warm_signal.wait_dequeue(token);
+        if (first_draws)
+            free_first_draw_threads++;
+        (first_draws ? first_draw_signal : warm_signal).wait_dequeue(token);
+        if (first_draws)
+            free_first_draw_threads--;
         if (token)
             break;
         // the most urgent request there is
         WarmRequest *request = nullptr;
-        if (!warm_first_draws.try_dequeue(request) && !warm_created.try_dequeue(request) && !warm_versions.try_dequeue(request))
+        bool found = (first_draws || use_pipeline_libraries) && warm_first_draws.try_dequeue(request);
+        if (!first_draws)
+            found = found || warm_created.try_dequeue(request) || warm_versions.try_dequeue(request);
+        if (!found)
             continue;
-        if (!warm_stopping) {
+        if (!use_pipeline_libraries) {
+            const bool urgent = first_draws && !use_async_compilation;
+            set_compile_urgency(thread, urgent ? draw_nice : 10, urgent, first_draws ? draw_nice : 10);
+        }
+        if (!warm_stopping && !use_pipeline_libraries && request->kind != WarmRequest::CACHE_FILE) {
+            build_ahead(*request, mem);
+        } else if (!warm_stopping) {
             switch (request->kind) {
             case WarmRequest::PAIR:
             case WarmRequest::FIRST_DRAW:
@@ -2774,20 +3081,26 @@ void PipelineCache::warm_thread(MemState &mem) {
             case WarmRequest::VERSION:
                 build_format_version(*request, mem);
                 break;
+            case WarmRequest::REGISTERED:
+                break;
             case WarmRequest::CACHE_FILE:
                 write_adopted_shader(*request);
                 break;
             }
         }
         delete request;
+        if (!use_pipeline_libraries)
+            compile_finished(thread);
     }
 }
 
 void PipelineCache::stop_warm_threads() {
     warm_enabled = false;
     warm_stopping = true;
-    for (size_t i = 0; i < warm_threads.size(); i++)
+    for (size_t i = 0; i < warm_threads.size(); i++) {
         warm_signal.enqueue(1);
+        first_draw_signal.enqueue(1);
+    }
     for (auto &thread : warm_threads) {
         if (thread.joinable())
             thread.join();
@@ -2798,7 +3111,7 @@ void PipelineCache::stop_warm_threads() {
         while (queue->try_dequeue(request))
             delete request;
     uint8_t token;
-    while (warm_signal.try_dequeue(token)) {
+    while (warm_signal.try_dequeue(token) || first_draw_signal.try_dequeue(token)) {
     }
     warm_stopping = false;
 }
@@ -2871,7 +3184,7 @@ void PipelineCache::warm_pair(const WarmRequest &request, MemState &mem) try {
         });
     }
     // a first draw whose scene is known is built for the render passes of that scene only
-    const bool scene_state = request.kind == WarmRequest::FIRST_DRAW && request.scene_known && use_pipeline_libraries;
+    const bool scene_state = request.kind == WarmRequest::FIRST_DRAW && request.scene_known;
     if (scene_state)
         states = { first_draw_state(request) };
 
@@ -2896,13 +3209,11 @@ void PipelineCache::warm_pair(const WarmRequest &request, MemState &mem) try {
         hints.color_format = static_cast<SceGxmColorFormat>(warm_state.color_format);
         const bool fragment_ready = shader_available(fragment_gxp, fragment_binding.fragment_program->hash, false, hints)
             || fragment_codegen_independent(fragment_gxp, fragment_binding.fragment_program->hash, hints);
-        if (!fragment_ready && !use_pipeline_libraries)
-            continue;
         const vk::RenderPass render_pass = interlock ? warm_state.interlock_render_pass : warm_state.render_pass;
         if (!render_pass)
             continue;
         GxmRecordState record{};
-        if (use_pipeline_libraries) {
+        {
             std::lock_guard<std::mutex> guard(warm_mutex);
             if (warm_record.size() == record_pipeline_len)
                 memcpy(static_cast<void *>(&record), warm_record.data(), record_pipeline_len);
@@ -2918,39 +3229,230 @@ void PipelineCache::warm_pair(const WarmRequest &request, MemState &mem) try {
             }
         }
 
-        if (use_pipeline_libraries) {
-            PipelineParts parts;
-            std::array<vk::Pipeline, LIBRARY_PART_COUNT> part_pipelines{};
-            if (!build_pipeline_parts(parts, SCE_GXM_PRIMITIVE_TRIANGLES, render_pass, vertex_binding, fragment_binding, record, has_color_surface_data, hints, warm_state.casts, mem, false, false))
-                continue;
-            if (!fragment_ready && !parts.is_fragment_disabled && first_draw) {
-                auto version = std::async(std::launch::async, [&] {
-                    build_version_part(fragment_binding, parts, full_signature(parts.fragment_textures_used, parts.fragment_hints.fragment_textures), mem);
-                });
-                build_library_parts(parts, part_pipelines, mem, true, true);
-                version.get();
-                continue;
-            }
-            // a first draw's job builds its vertex and fragment parts at the same time
-            build_library_parts(parts, part_pipelines, mem, true, !fragment_ready, first_draw);
-            // the likely versions later
-            if (!fragment_ready && !parts.is_fragment_disabled)
-                queue_format_analysis(request, parts, warm_state);
+        PipelineParts parts;
+        std::array<vk::Pipeline, LIBRARY_PART_COUNT> part_pipelines{};
+        if (!build_pipeline_parts(parts, SCE_GXM_PRIMITIVE_TRIANGLES, render_pass, vertex_binding, fragment_binding, record, has_color_surface_data, hints, warm_state.casts, mem, false, false))
+            continue;
+        if (!fragment_ready && !parts.is_fragment_disabled && first_draw) {
+            auto version = std::async(std::launch::async, [&] {
+                build_version_part(fragment_binding, parts, full_signature(parts.fragment_textures_used, parts.fragment_hints.fragment_textures), mem);
+            });
+            build_library_parts(parts, part_pipelines, mem, true, true);
+            version.get();
             continue;
         }
-
-        vk::Pipeline pipeline;
-        if (support_cache_only_creation)
-            pipeline = compile_pipeline(SCE_GXM_PRIMITIVE_TRIANGLES, render_pass, vertex_binding, fragment_binding, record, has_color_surface_data, hints, warm_state.casts, mem, true);
-        if (!pipeline)
-            pipeline = compile_pipeline(SCE_GXM_PRIMITIVE_TRIANGLES, render_pass, vertex_binding, fragment_binding, record, has_color_surface_data, hints, warm_state.casts, mem);
-        if (!pipeline)
-            continue;
-        // only the driver cache entry is wanted: the draw creates its own pipeline from it
-        state.device.destroyPipeline(pipeline);
+        // a first draw's job builds its vertex and fragment parts at the same time
+        build_library_parts(parts, part_pipelines, mem, true, !fragment_ready, first_draw);
+        // the likely versions later
+        if (!fragment_ready && !parts.is_fragment_disabled)
+            queue_format_analysis(request, parts, warm_state);
     }
 } catch (const std::exception &error) {
     LOG_WARN("[PIPEWARM] background compile failed: {}", error.what());
+}
+
+// drivers without pipeline libraries: puts the whole pipeline of a pair into the driver cache before a draw needs it
+PipelineCache::Ahead PipelineCache::build_ahead(const WarmRequest &request, MemState &mem) try {
+    const ProgramBinding &vertex_binding = *request.vertex;
+    const ProgramBinding &fragment_binding = *request.fragment;
+    const SceGxmProgram &vertex_gxp = *vertex_binding.program();
+    const SceGxmProgram &fragment_gxp = *fragment_binding.program();
+    const bool first_draw = request.kind == WarmRequest::FIRST_DRAW;
+    const bool registered = request.kind == WarmRequest::REGISTERED;
+    if (first_draw && build_registered) {
+        const RegisteredPairs::State drawn{
+            .color_format = static_cast<SceGxmColorFormat>(request.color_format),
+            .color_gamma = request.color_gamma,
+            .color_data = request.color_data,
+            .near_clip_test = request.near_clip_test,
+        };
+        registered_pairs->drawn(vertex_binding.vertex_program->hash, fragment_binding.fragment_program->hash, request.scene_known ? &drawn : nullptr, request.formats.data(), fragment_binding.fragment_program->output_register_format);
+        wake_registered_threads();
+    }
+    const auto superseded = [&] { return pairs_drawn.contains(request.pair_key) || (!first_draw && first_draw_pairs.contains(request.pair_key)); };
+
+    std::vector<WarmState> states;
+    {
+        std::lock_guard<std::mutex> guard(warm_mutex);
+        if (superseded())
+            return Ahead::NOT_BUILT;
+        states = warm_states;
+    }
+    if (states.empty()) {
+        // nothing drawn yet: an RGBA8 surface without casts
+        states.push_back(WarmState{
+            .color_format = static_cast<uint32_t>(SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR),
+            .near_clip_test = state.features.support_clip_distance,
+            .render_pass = warm_render_pass,
+            .interlock_render_pass = warm_interlock_render_pass,
+        });
+    }
+    const bool scene_state = request.scene_known;
+    if (scene_state)
+        states = { first_draw_state(request) };
+
+    shader::Hints hints{ .attributes = &vertex_binding.attributes };
+    std::fill_n(hints.vertex_textures, SCE_GXM_MAX_TEXTURE_UNITS, four_channel_u8);
+    const std::array<SceGxmTextureFormat, SCE_GXM_MAX_TEXTURE_UNITS> formats = first_draw || registered ? request.formats : likely_formats();
+    std::copy(formats.begin(), formats.end(), hints.fragment_textures);
+    hints.output_register_format = fragment_binding.fragment_program->output_register_format;
+
+    Ahead outcome = Ahead::NOT_BUILT;
+    const bool interlock = state.features.support_shader_interlock && fragment_gxp.is_frag_color_used();
+    for (const WarmState &warm_state : states) {
+        const vk::RenderPass render_pass = interlock ? warm_state.interlock_render_pass : warm_state.render_pass;
+        if (!render_pass)
+            continue;
+        hints.color_format = static_cast<SceGxmColorFormat>(warm_state.color_format);
+        GxmRecordState record{};
+        record.near_clip = warm_state.near_clip_test ? NearClip::FragmentTest : NearClip::Gpu;
+        record.color_base_format = gxm::get_base_format(hints.color_format);
+        bool has_color_surface_data = warm_state.raw || record.color_base_format != SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16;
+        if (scene_state) {
+            has_color_surface_data = request.color_data;
+            record.is_gamma_corrected = request.color_data && request.color_gamma;
+            if (!request.color_data)
+                record.color_base_format = SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8;
+        }
+
+        PipelineParts parts;
+        if (!build_pipeline_parts(parts, SCE_GXM_PRIMITIVE_TRIANGLES, render_pass, vertex_binding, fragment_binding, record, has_color_surface_data, hints, warm_state.casts, mem, false, false))
+            continue;
+        const uint64_t pair_state = build_ahead_key(request.pair_key, warm_state.key(), 0);
+        const uint64_t formats_signature = full_signature(parts.fragment_textures_used, parts.fragment_hints.fragment_textures);
+        if ((request.kind == WarmRequest::PAIR || request.kind == WarmRequest::VERSION) && build_registered && prepared->has_pair(pair_state))
+            continue;
+        uint64_t signature = 0;
+        if (!parts.is_fragment_disabled && !shader_available(fragment_gxp, parts.fragment_hash, false, parts.fragment_hints)) {
+            if (request.kind != WarmRequest::PAIR) {
+                signature = formats_signature;
+            } else if (!fragment_codegen_independent(fragment_gxp, parts.fragment_hash, parts.fragment_hints)) {
+                // it depends on the texture formats: later, when the first draws have shown which ones the game uses
+                auto *version = new WarmRequest(request);
+                version->kind = WarmRequest::VERSION;
+                queue_warm(warm_versions, version);
+                return outcome;
+            }
+        }
+
+        const uint64_t key = build_ahead_key(request.pair_key, warm_state.key(), signature);
+        {
+            std::lock_guard<std::mutex> guard(warm_mutex);
+            if (superseded())
+                return outcome;
+            if (registered && (built_ahead.contains(key) || built_ahead.contains(pair_state))) {
+                outcome = Ahead::BUILT;
+                continue;
+            }
+            const auto [running, inserted] = builds_ahead.insert({ key, current_thread() });
+            if (!inserted) {
+                if (first_draw)
+                    set_compile_urgency(running->second, current_nice(), !use_async_compilation, normal_nice);
+                continue;
+            }
+        }
+        struct Running {
+            PipelineCache &cache;
+            uint64_t key;
+            ~Running() {
+                {
+                    std::lock_guard<std::mutex> guard(cache.warm_mutex);
+                    cache.builds_ahead.erase(key);
+                }
+                cache.build_ahead_done.notify_all();
+            }
+        };
+        {
+            const Running running{ *this, key };
+            const bool vertex_ready = shader_available(vertex_gxp, parts.vertex_hash, true, hints);
+            if (!vertex_ready && !vertex_ignores_draw(vertex_binding) && !codegen_ignores_draw_hints(vertex_gxp, true, hints))
+                return outcome;
+            if (registered) {
+                if (vertex_ready && !signature && support_cache_only_creation) {
+                    const vk::Pipeline known = compile_pipeline(SCE_GXM_PRIMITIVE_TRIANGLES, render_pass, vertex_binding, fragment_binding, record, has_color_surface_data, hints, warm_state.casts, mem, true, { .translate = true });
+                    if (known) {
+                        state.device.destroyPipeline(known);
+                        return Ahead::KNOWN;
+                    }
+                }
+                if (build_pair(request, parts, render_pass, record, has_color_surface_data, pair_state, formats_signature, mem))
+                    outcome = Ahead::BUILT;
+                continue;
+            }
+            vk::ShaderModule version;
+            if (signature) {
+                std::string suffix;
+                version = version_module(fragment_binding, shader_cache_key(&fragment_gxp, parts.fragment_hash, false, parts.fragment_hints, state.features, suffix), signature, parts.fragment_hints);
+                if (!version)
+                    continue;
+            }
+            if (first_draw) {
+                const vk::Pipeline pipeline = build_from_registration(pair_state, SCE_GXM_PRIMITIVE_TRIANGLES, render_pass, vertex_binding, fragment_binding, record, has_color_surface_data, hints, warm_state.casts, mem, true, version);
+                if (pipeline) {
+                    state.device.destroyPipeline(pipeline);
+                    std::lock_guard<std::mutex> guard(warm_mutex);
+                    built_ahead.insert(key);
+                    outcome = Ahead::BUILT;
+                    continue;
+                }
+            }
+            // only the driver cache entry is wanted: the draw creates its own pipeline from it
+            const vk::Pipeline pipeline = compile_pipeline(SCE_GXM_PRIMITIVE_TRIANGLES, render_pass, vertex_binding, fragment_binding, record, has_color_surface_data, hints, warm_state.casts, mem, false, { .fragment = version });
+            if (pipeline) {
+                state.device.destroyPipeline(pipeline);
+                std::lock_guard<std::mutex> guard(warm_mutex);
+                built_ahead.insert(key);
+                outcome = Ahead::BUILT;
+            }
+        }
+        if (first_draw && signature)
+            learn_unit_formats(fragment_binding, parts.fragment_hints);
+    }
+    return outcome;
+} catch (const std::exception &error) {
+    LOG_WARN("Building a pipeline ahead of its draw failed: {}", error.what());
+    return Ahead::NOT_BUILT;
+}
+
+// a pipeline a warm thread has started on is ready sooner than one started now
+void PipelineCache::wait_for_build_ahead(const std::array<uint64_t, 2> &keys, bool draw) {
+    std::unique_lock<std::mutex> lock(warm_mutex);
+    for (const uint64_t key : keys) {
+        const auto running = builds_ahead.find(key);
+        if (running == builds_ahead.end())
+            continue;
+        set_compile_urgency(running->second, current_nice(), draw, current_nice());
+        build_ahead_done.wait(lock, [&] { return !builds_ahead.contains(key); });
+    }
+}
+
+// a game mostly binds the same kind of texture to a unit
+std::array<SceGxmTextureFormat, SCE_GXM_MAX_TEXTURE_UNITS> PipelineCache::likely_formats() const {
+    std::array<SceGxmTextureFormat, SCE_GXM_MAX_TEXTURE_UNITS> formats;
+    for (uint32_t unit = 0; unit < SCE_GXM_MAX_TEXTURE_UNITS; unit++)
+        formats[unit] = unit_class_counts[unit][1] > unit_class_counts[unit][0] ? one_channel_u8 : four_channel_u8;
+    return formats;
+}
+
+// hints: the formats of a first draw. Only units whose format changes the shader count
+void PipelineCache::learn_unit_formats(const ProgramBinding &fragment, const shader::Hints &hints) {
+    const auto translate = [&](const shader::Hints &with) {
+        return shader::convert_gxp(*fragment.program(), "warm", state.features, shader::Target::SpirVVulkan, with, false, false).spirv;
+    };
+    const std::array<SceGxmTextureFormat, SCE_GXM_MAX_TEXTURE_UNITS> likely = likely_formats();
+    shader::Hints guess = hints;
+    std::copy(likely.begin(), likely.end(), guess.fragment_textures);
+    if (translate(guess) == translate(hints))
+        return;
+    for (uint32_t unit = 0; unit < SCE_GXM_MAX_TEXTURE_UNITS; unit++) {
+        const uint32_t bound = texture_class(hints.fragment_textures[unit]);
+        if (!fragment.fragment_program->textures_used[unit] || bound == texture_class(likely[unit]))
+            continue;
+        if (bound == texture_class(four_channel_u8))
+            unit_class_counts[unit][0]++;
+        else if (bound == texture_class(one_channel_u8))
+            unit_class_counts[unit][1]++;
+    }
 }
 
 bool PipelineCache::fragment_codegen_independent(const SceGxmProgram &program, const Sha256Hash &base_hash, const shader::Hints &hints) {
@@ -2960,7 +3462,7 @@ bool PipelineCache::fragment_codegen_independent(const SceGxmProgram &program, c
         std::lock_guard<std::mutex> guard(versions_mutex);
         if (format_independent.contains(shader_key))
             return true;
-        if (format_versions.contains(shader_key))
+        if (use_pipeline_libraries && format_versions.contains(shader_key))
             return false;
     }
     if (!codegen_ignores_draw_hints(program, false, hints))
@@ -3120,10 +3622,13 @@ vk::ShaderModule PipelineCache::version_module(const ProgramBinding &fragment, c
         if (found != versions.modules.end())
             return found->second;
     }
-    shader::usse::SpirvCode code = shader::convert_gxp(*fragment.program(), hex_string(fragment.fragment_program->hash), state.features, shader::Target::SpirVVulkan, hints, fragment.is_maskupdate, false).spirv;
-    if (code.empty())
-        return nullptr;
-    const vk::ShaderModule module = state.device.createShaderModule(vk::ShaderModuleCreateInfo{ .codeSize = code.size() * sizeof(uint32_t), .pCode = code.data() });
+    vk::ShaderModule module = prepared_module(shader_key, signature);
+    if (!module) {
+        shader::usse::SpirvCode code = shader::convert_gxp(*fragment.program(), hex_string(fragment.fragment_program->hash), state.features, shader::Target::SpirVVulkan, hints, fragment.is_maskupdate, false).spirv;
+        if (code.empty())
+            return nullptr;
+        module = state.device.createShaderModule(vk::ShaderModuleCreateInfo{ .codeSize = code.size() * sizeof(uint32_t), .pCode = code.data() });
+    }
     std::lock_guard<std::mutex> guard(versions_mutex);
     FormatVersions &versions = format_versions[shader_key];
     const auto [found, inserted] = versions.modules.insert({ signature, module });
@@ -3222,33 +3727,54 @@ void PipelineCache::adopt_format_version(PipelineParts &parts, uint64_t pass_cla
             return;
 }
 
-bool PipelineCache::adopt_version_code(const Sha256Hash &shader_key, uint64_t signature, const PipelineParts &parts) {
+bool PipelineCache::adopt_version_code(const Sha256Hash &shader_key, uint64_t signature, const PipelineParts &parts, bool is_vertex) {
+    const SceGxmProgram &program = is_vertex ? *parts.vertex_gxp : *parts.fragment_gxp;
+    const shader::Hints &hints = is_vertex ? parts.hints : parts.fragment_hints;
+    const auto adopt = [&](vk::ShaderModule module) {
+        std::lock_guard<std::mutex> guard(shaders_mutex);
+        vk::ShaderModule &slot = shaders[shader_key];
+        if (slot)
+            return false;
+        slot = module;
+        const Sha256Hash empty_hash{};
+        state.shaders_cache_hashs.push_back(is_vertex ? ShadersHash{ shader_key, empty_hash } : ShadersHash{ empty_hash, shader_key });
+        return true;
+    };
+    bool adopted = false;
     {
         std::lock_guard<std::mutex> guard(versions_mutex);
-        FormatVersions &versions = format_versions[shader_key];
-        const auto found = versions.modules.find(signature);
-        if (found == versions.modules.end())
-            return false;
-        {
-            std::lock_guard<std::mutex> shaders_guard(shaders_mutex);
-            vk::ShaderModule &slot = shaders[shader_key];
-            if (slot)
-                return false;
-            slot = found->second;
-            const Sha256Hash empty_hash{};
-            state.shaders_cache_hashs.push_back({ empty_hash, shader_key });
+        const auto versions = format_versions.find(shader_key);
+        if (versions != format_versions.end()) {
+            const auto found = versions->second.modules.find(signature);
+            if (found != versions->second.modules.end()) {
+                if (!adopt(found->second))
+                    return false;
+                versions->second.modules.erase(found);
+                adopted = true;
+            }
         }
-        versions.modules.erase(found);
+    }
+    if (!adopted) {
+        // the saved shader of an earlier session comes first
+        if (shader_available(program, is_vertex ? parts.vertex_hash : parts.fragment_hash, is_vertex, hints))
+            return false;
+        const vk::ShaderModule module = prepared_module(shader_key, signature);
+        if (!module)
+            return false;
+        if (!adopt(module)) {
+            state.device.destroy(module);
+            return false;
+        }
     }
     auto *cache_file = new WarmRequest;
     cache_file->kind = WarmRequest::CACHE_FILE;
-    const auto *gxp = reinterpret_cast<const uint8_t *>(parts.fragment_gxp);
-    cache_file->gxp.assign(gxp, gxp + parts.fragment_gxp->size);
-    cache_file->fragment_hash = parts.fragment_hash;
+    const auto *gxp = reinterpret_cast<const uint8_t *>(&program);
+    cache_file->gxp.assign(gxp, gxp + program.size);
+    cache_file->base_hash = is_vertex ? parts.vertex_hash : parts.fragment_hash;
     cache_file->maskupdate = parts.maskupdate;
-    cache_file->hints = parts.fragment_hints;
-    if (parts.fragment_hints.attributes) {
-        cache_file->attributes = *parts.fragment_hints.attributes;
+    cache_file->hints = hints;
+    if (hints.attributes) {
+        cache_file->attributes = *hints.attributes;
         cache_file->hints.attributes = &cache_file->attributes;
     }
     queue_warm(warm_created, cache_file);
@@ -3258,10 +3784,10 @@ bool PipelineCache::adopt_version_code(const Sha256Hash &shader_key, uint64_t si
 void PipelineCache::write_adopted_shader(const WarmRequest &request) try {
     const SceGxmProgram &program = *reinterpret_cast<const SceGxmProgram *>(request.gxp.data());
     std::string suffix;
-    shader_cache_key(&program, request.fragment_hash, false, request.hints, state.features, suffix);
+    shader_cache_key(&program, request.base_hash, program.is_vertex(), request.hints, state.features, suffix);
     load_spirv_shader(program, state.features, true, request.hints, request.maskupdate, state.shaders_path, state.shaders_log_path, fmt::format("vk{}{}", shader::CURRENT_VERSION, suffix), true);
 } catch (const std::exception &error) {
-    LOG_WARN("Writing the cache file of an adopted fragment shader failed: {}", error.what());
+    LOG_WARN("Writing the cache file of an adopted shader failed: {}", error.what());
 }
 
 uint64_t PipelineCache::fragment_key_of(const PipelineParts &parts, uint64_t pass_class) {
@@ -3321,8 +3847,320 @@ PipelineCache::WarmState PipelineCache::first_draw_state(const WarmRequest &requ
         .color_format = request.color_format,
         .raw = state.features.preserve_f16_nan_as_u16 && f16,
         .casts = false,
+        .near_clip_test = use_pipeline_libraries || request.near_clip_test,
+        .gamma = !use_pipeline_libraries && request.color_data && request.color_gamma,
         .render_pass = retrieve_render_pass(format, true, true, true, transient, false, f16),
         .interlock_render_pass = state.features.support_shader_interlock ? retrieve_render_pass(format, true, true, true, transient, true) : vk::RenderPass(),
     };
+}
+
+// on the game's threads
+void PipelineCache::program_registered(int thread, uint32_t address, const SceGxmProgram *program) {
+    if (!build_registered || (program && memcmp(&program->magic, "GXP", 4) != 0))
+        return;
+    Registration registration{ .thread = thread, .address = address };
+    if (program) {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(program);
+        registration.gxp.assign(bytes, bytes + program->size);
+    }
+    bool first;
+    {
+        std::lock_guard<std::mutex> guard(registration_mutex);
+        if (registered_stopping)
+            return;
+        first = registrations.empty();
+        registrations.push_back(std::move(registration));
+        if (program)
+            last_registration_ms = steady_ms();
+    }
+    if (first)
+        registered_work.notify_all();
+}
+
+bool PipelineCache::in_play() const {
+    return pipelines_in_picture > 40 && steady_ms() - last_picture_ms < 500;
+}
+
+void PipelineCache::color_surface_created(SceGxmColorFormat format, uint32_t width, uint32_t height) {
+    if (build_registered)
+        registered_pairs->surface(format, width, height);
+}
+
+void PipelineCache::wake_registered_threads() {
+    {
+        std::lock_guard<std::mutex> guard(registration_mutex);
+        registered_changes++;
+    }
+    registered_work.notify_all();
+}
+
+// one thread at a time: a vertex program and the fragment program the same game thread registers next are a pair
+void PipelineCache::take_registrations() {
+    const std::unique_lock<std::mutex> intake(intake_mutex, std::try_to_lock);
+    if (!intake)
+        return;
+    std::vector<Registration> taken;
+    {
+        std::lock_guard<std::mutex> guard(registration_mutex);
+        taken.swap(registrations);
+    }
+    if (taken.empty())
+        return;
+    if (!prepared->is_open()) {
+        const uint64_t code_limit = static_cast<uint64_t>(std::clamp(SDL_GetSystemRAM() / 128, 24, 96)) << 20;
+        prepared->open(renderdoc_attached() ? fs::path() : state.shaders_path / fmt::format("prepared-vk{}", shader::CURRENT_VERSION), state.physical_device_properties, code_limit);
+    }
+    const int64_t now_ms = steady_ms();
+    for (Registration &registration : taken) {
+        if (registration.gxp.empty()) {
+            const auto known = registered_hashes.find(registration.address);
+            if (known != registered_hashes.end()) {
+                registered_pairs->unload(known->second);
+                registered_hashes.erase(known);
+            }
+            continue;
+        }
+        RegisteredProgram program{ std::make_shared<const std::vector<uint8_t>>(std::move(registration.gxp)) };
+        const SceGxmProgram &gxp = *reinterpret_cast<const SceGxmProgram *>(program.gxp->data());
+        program.hash = program_hash(gxp, state.features);
+        registered_hashes[registration.address] = program.hash;
+        registered_pairs->load(program.hash);
+        RegisteredProgram &vertex = last_vertex_programs[registration.thread];
+        if (gxp.is_vertex()) {
+            vertex = std::move(program);
+        } else {
+            if (vertex.gxp && RegisteredPairs::can_be_pair(*reinterpret_cast<const SceGxmProgram *>(vertex.gxp->data()), gxp))
+                registered_pairs->add(vertex.gxp, program.gxp, vertex.hash, program.hash, now_ms);
+            vertex = {};
+        }
+    }
+    wake_registered_threads();
+}
+
+namespace {
+// the objects the game would create a registered program with. The driver compiles the same code for all vertex formats
+std::shared_ptr<ProgramBinding> registered_binding(State &state, const RegisteredPairs::Program &gxp, SceGxmOutputRegisterFormat output_format) {
+    auto binding = std::make_shared<ProgramBinding>();
+    binding->gxp = *gxp;
+    const SceGxmProgram &program = *binding->program();
+    GXPPtrMap unused;
+    if (program.is_fragment()) {
+        std::unique_ptr<FragmentProgram> created;
+        renderer::create(created, state, program, nullptr, unused, output_format);
+        binding->fragment_program = std::move(created);
+        return binding;
+    }
+    std::unique_ptr<VertexProgram> created;
+    renderer::create(created, state, program, unused, {});
+    SceGxmVertexStream stream{};
+    for (const auto &[register_index, info] : created->attribute_infos) {
+        SceGxmVertexAttribute attribute{};
+        attribute.offset = stream.stride;
+        attribute.format = !info.is_integer ? SCE_GXM_ATTRIBUTE_FORMAT_F32 : info.is_signed ? SCE_GXM_ATTRIBUTE_FORMAT_S16
+                                                                                            : SCE_GXM_ATTRIBUTE_FORMAT_U16;
+        attribute.componentCount = info.component_count;
+        attribute.regIndex = static_cast<uint16_t>(register_index);
+        binding->attributes.push_back(attribute);
+        stream.stride += 16;
+    }
+    binding->streams = { stream };
+    binding->vertex_program = std::move(created);
+    return binding;
+}
+
+class PairCache {
+public:
+    PairCache(vk::Device device, const std::vector<uint8_t> &data)
+        : device(device)
+        , cache(device.createPipelineCache({ .initialDataSize = data.size(), .pInitialData = data.data() })) {}
+    ~PairCache() { device.destroy(cache); }
+    PairCache(const PairCache &) = delete;
+    PairCache &operator=(const PairCache &) = delete;
+    vk::PipelineCache get() const { return cache; }
+
+private:
+    vk::Device device;
+    vk::PipelineCache cache;
+};
+
+class TemporaryModule {
+public:
+    TemporaryModule(vk::Device device, const std::vector<uint32_t> &code)
+        : device(device)
+        , module(code.empty() ? vk::ShaderModule() : device.createShaderModule({ .codeSize = code.size() * sizeof(uint32_t), .pCode = code.data() })) {}
+    ~TemporaryModule() { device.destroy(module); }
+    TemporaryModule(const TemporaryModule &) = delete;
+    TemporaryModule &operator=(const TemporaryModule &) = delete;
+    vk::ShaderModule get() const { return module; }
+
+private:
+    vk::Device device;
+    vk::ShaderModule module;
+};
+} // namespace
+
+void PipelineCache::registered_thread(MemState &mem, int index) {
+    const int thread = current_thread();
+    uint32_t seen = 0;
+    while (true) {
+        take_registrations();
+        bool loading;
+        {
+            std::lock_guard<std::mutex> guard(registration_mutex);
+            if (registered_stopping)
+                return;
+            seen = registered_changes;
+            loading = steady_ms() - last_registration_ms < 20000 && !in_play();
+        }
+        // what a draw needs comes first
+        CompileRequest *left_out = nullptr;
+        if (index < registered_threads_for_draws && use_async_compilation && pipeline_compile_queue.try_dequeue(left_out)) {
+            set_compile_urgency(thread, 10, false, normal_nice);
+            compile_queued(left_out, mem);
+            compile_finished(thread);
+            continue;
+        }
+        WarmRequest *first_draw = nullptr;
+        if (index < registered_threads_for_draws && first_draws_queued() && warm_first_draws.try_dequeue(first_draw)) {
+            const std::unique_ptr<WarmRequest> request(first_draw);
+            set_compile_urgency(thread, 10, false, normal_nice);
+            build_ahead(*request, mem);
+            compile_finished(thread);
+            continue;
+        }
+        // all threads only as long as nothing is drawn
+        loading = loading && warm_first_draws.size_approx() == 0 && pipeline_compile_queue.size_approx() == 0;
+        std::optional<RegisteredPairs::Job> job;
+        // one thread while the game is played
+        const bool working = build_registered && (loading || index == 0);
+        if (working)
+            job = registered_pairs->next();
+        if (!job) {
+            std::unique_lock<std::mutex> lock(registration_mutex);
+            registered_work.wait(lock, [&] { return registered_stopping || !registrations.empty() || registered_changes != seen; });
+            continue;
+        }
+        set_compile_urgency(thread, loading ? 10 : 19, false, loading ? 10 : 19);
+        RegisteredPairs::Result result = RegisteredPairs::Result::LEFT_OUT;
+        try {
+            WarmRequest request;
+            request.kind = WarmRequest::REGISTERED;
+            request.vertex = registered_binding(state, job->vertex, SCE_GXM_OUTPUT_REGISTER_FORMAT_DECLARED);
+            request.fragment = registered_binding(state, job->fragment, job->output_format);
+            request.pair_key = warm_pair_key(job->vertex_hash, job->fragment_hash, job->output_format);
+            request.scene_known = true;
+            request.color_format = static_cast<uint32_t>(job->state.color_format);
+            request.color_gamma = job->state.color_gamma;
+            request.color_data = job->state.color_data;
+            request.near_clip_test = job->state.near_clip_test;
+            request.formats = job->formats;
+            const Ahead outcome = build_ahead(request, mem);
+            result = outcome == Ahead::BUILT ? RegisteredPairs::Result::BUILT : outcome == Ahead::KNOWN ? RegisteredPairs::Result::KNOWN
+                                                                                                        : RegisteredPairs::Result::LEFT_OUT;
+        } catch (const std::exception &error) {
+            LOG_WARN("Building a registered shader pair failed: {}", error.what());
+        }
+        compile_finished(thread);
+        registered_pairs->finished(*job, result);
+    }
+}
+
+void PipelineCache::stop_registered_threads() {
+    build_registered = false;
+    {
+        std::lock_guard<std::mutex> guard(registration_mutex);
+        registered_stopping = true;
+        registrations.clear();
+    }
+    registered_work.notify_all();
+    for (std::thread &thread : registered_threads)
+        thread.join();
+    registered_threads.clear();
+    pipelines_in_picture = 0;
+    registered_hashes.clear();
+    last_vertex_programs.clear();
+    registered_pairs->clear();
+    prepared->close();
+    registered_reused = registered_compiled_again = 0;
+}
+
+bool PipelineCache::build_pair(const WarmRequest &request, PipelineParts &parts, vk::RenderPass render_pass, const GxmRecordState &record, bool has_color_surface_data, uint64_t pair_state, uint64_t signature, MemState &mem) {
+    std::string suffix;
+    const std::vector<uint32_t> vertex_code = translated_code(*request.vertex, parts.vertex_hash, shader_cache_key(parts.vertex_gxp, parts.vertex_hash, true, parts.hints, state.features, suffix), 0, parts.hints);
+    if (vertex_code.empty())
+        return false;
+    std::vector<uint32_t> fragment_code;
+    if (!parts.is_fragment_disabled) {
+        fragment_code = translated_code(*request.fragment, parts.fragment_hash, shader_cache_key(parts.fragment_gxp, parts.fragment_hash, false, parts.fragment_hints, state.features, suffix), signature, parts.fragment_hints);
+        if (fragment_code.empty())
+            return false;
+    }
+    const std::array<uint64_t, 2> code_hashes{ PreparedShaders::hash(vertex_code), PreparedShaders::hash(fragment_code) };
+    const uint64_t code_hash = XXH3_64bits(code_hashes.data(), sizeof(code_hashes));
+    if (!prepared->has_pair(pair_state, code_hash)) {
+        const TemporaryModule vertex(state.device, vertex_code);
+        const TemporaryModule fragment(state.device, fragment_code);
+        const PairCache cache(state.device, {});
+        const vk::Pipeline pipeline = compile_pipeline(SCE_GXM_PRIMITIVE_TRIANGLES, render_pass, *request.vertex, *request.fragment, record, has_color_surface_data, parts.hints, false, mem, false, { .vertex = vertex.get(), .fragment = fragment.get(), .cache = cache.get() });
+        if (!pipeline)
+            return false;
+        state.device.destroyPipeline(pipeline);
+        prepared->add_pair(pair_state, code_hash, signature, state.device.getPipelineCacheData(cache.get()));
+    }
+    return true;
+}
+
+vk::Pipeline PipelineCache::build_from_registration(uint64_t pair_state, SceGxmPrimitiveType type, vk::RenderPass render_pass, const ProgramBinding &vertex_program_binding, const ProgramBinding &fragment_program_binding, const GxmRecordState &record, bool has_color_surface_data, const shader::Hints &hints, bool has_casts, MemState &mem, bool translate, vk::ShaderModule fragment) try {
+    if (!build_registered || !pair_state)
+        return nullptr;
+    const uint64_t signature = full_signature(static_cast<uint32_t>(fragment_program_binding.fragment_program->textures_used.to_ulong()), hints.fragment_textures);
+    const std::vector<uint8_t> data = prepared->pair_data(pair_state, signature, !support_cache_only_creation);
+    if (data.empty())
+        return nullptr;
+    const PairCache cache(state.device, data);
+    const vk::Pipeline pipeline = compile_pipeline(type, render_pass, vertex_program_binding, fragment_program_binding, record, has_color_surface_data, hints, has_casts, mem, support_cache_only_creation, { .fragment = fragment, .cache = cache.get(), .translate = translate });
+    if (!compile_driver_ms)
+        return pipeline;
+    if (support_cache_only_creation ? static_cast<bool>(pipeline) : compile_driver_ms < 5) {
+        registered_reused++;
+        return pipeline;
+    }
+    if (prepared->has_formats(pair_state, signature) && ++registered_compiled_again >= 8 && registered_compiled_again > registered_reused && build_registered.exchange(false))
+        LOG_WARN("Building shaders when the game registers them is not supported by this driver: it compiled {} of {} again for their draws", registered_compiled_again.load(), registered_compiled_again + registered_reused);
+    if (pipeline)
+        prepared->add_pair(pair_state, 0, signature, state.device.getPipelineCacheData(cache.get()));
+    return pipeline;
+} catch (const std::exception &error) {
+    LOG_WARN("Using a shader pair built from its registration failed: {}", error.what());
+    return nullptr;
+}
+
+// nothing in it is translated from the textures or the vertex formats of the draw
+bool PipelineCache::vertex_ignores_draw(const ProgramBinding &vertex) const {
+    const SceGxmProgram &program = *vertex.program();
+    const SceGxmProgramParameter *parameters = program.program_parameters();
+    for (uint32_t i = 0; i < program.parameter_count; i++)
+        if (parameters[i].category == SCE_GXM_PARAMETER_CATEGORY_SAMPLER)
+            return false;
+    return vertex.vertex_program->textures_used.none() && (!vertex.vertex_program->attribute_infos.empty() || program.primary_reg_count == 0)
+        && state.features.support_rgb_attributes && state.features.support_scaled_attribute_formats;
+}
+
+std::vector<uint32_t> PipelineCache::translated_code(const ProgramBinding &binding, const Sha256Hash &base_hash, const Sha256Hash &shader_key, uint64_t signature, const shader::Hints &hints) {
+    const uint64_t key = PreparedShaders::code_key(shader_key, signature);
+    std::vector<uint32_t> code = prepared->code(key);
+    if (code.empty()) {
+        code = shader::convert_gxp(*binding.program(), hex_string(base_hash), state.features, shader::Target::SpirVVulkan, hints, binding.is_maskupdate, false).spirv;
+        if (!code.empty())
+            prepared->add_code(key, code);
+    }
+    return code;
+}
+
+vk::ShaderModule PipelineCache::prepared_module(const Sha256Hash &shader_key, uint64_t signature) {
+    if (!build_registered)
+        return nullptr;
+    const std::vector<uint32_t> code = prepared->code(PreparedShaders::code_key(shader_key, signature));
+    return code.empty() ? vk::ShaderModule() : state.device.createShaderModule({ .codeSize = code.size() * sizeof(uint32_t), .pCode = code.data() });
 }
 } // namespace renderer::vulkan

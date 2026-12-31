@@ -95,6 +95,19 @@ static uint32_t safe_copy_guest_range(const MemState &mem, Address addr, uint8_t
     return off;
 }
 
+// A block with both see-through and opaque texels is not always exact in ASTC: a texture with more than 2 % of them stays RGBA8.
+static bool few_see_through_blocks(const MemState &mem, Address address, uint32_t size) {
+    uint8_t blocks[0x1000];
+    uint32_t see_through = 0;
+    for (uint32_t at = 0; at < size; at += sizeof(blocks)) {
+        const uint32_t copied = safe_copy_guest_range(mem, address + at, blocks, std::min<uint32_t>(sizeof(blocks), size - at));
+        see_through += renderer::texture::count_see_through_bc1_blocks(blocks, copied / 8);
+        if (see_through * 50 > size / 8)
+            return false;
+    }
+    return size > 0;
+}
+
 static uint64_t hash_guest_texture_bytes(const MemState &mem, Address addr, uint32_t size) {
     if (!addr || size == 0)
         return 0;
@@ -910,7 +923,13 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
                 std::reverse(texture_pixels_lineared.begin() + i, texture_pixels_lineared.begin() + i + 4);
         }
 
-        if (is_etc ? !support_etc : (!support_dxt && gxm::is_bcn_format(base_format))) {
+        if (current_info->as_astc) {
+            const uint32_t block_count = (pixels_per_stride / 4) * (memory_height / 4);
+            texture_data_decompressed.resize(block_count * 16);
+            convert_bc1_to_astc(texture_data_decompressed.data(), static_cast<const uint8_t *>(pixels), block_count);
+            pixels = texture_data_decompressed.data();
+            upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_ASTC4x4;
+        } else if (is_etc ? !support_etc : (!support_dxt && gxm::is_bcn_format(base_format))) {
             // decompress the texture
             const int num_comp = is_etc ? 4 : gxm::get_num_components(base_format);
             texture_data_decompressed.resize(pixels_per_stride * memory_height * num_comp);
@@ -1177,6 +1196,14 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
 
     if (upload && !importing_texture && info->is_imported)
         configure = true;
+
+    if (configure || upload) {
+        const bool as_astc = bc1_as_astc && upload && !importing_texture && !export_textures && key_base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC1
+            && few_see_through_blocks(mem, gxm_texture.data_addr << 2, info->texture_size);
+        if (info->as_astc != as_astc)
+            configure = true;
+        info->as_astc = as_astc;
+    }
 
     select(index, gxm_texture);
 

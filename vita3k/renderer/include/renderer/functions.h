@@ -42,7 +42,10 @@ struct YUVConversionCache;
 bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProgram &program, const SceGxmBlendInfo *blend, GXPPtrMap &gxp_ptr_map, SceGxmOutputRegisterFormat output_format = SCE_GXM_OUTPUT_REGISTER_FORMAT_DECLARED, SceGxmMultisampleMode multisample_mode = SCE_GXM_MULTISAMPLE_NONE);
 bool create(std::unique_ptr<VertexProgram> &vp, State &state, const SceGxmProgram &program, GXPPtrMap &gxp_ptr_map, const std::vector<SceGxmVertexAttribute> &attributes);
 void warm_pipeline(State &state, const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment);
-void prefetch_first_draw(State &state, const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment, const SceGxmTextureFormat *fragment_formats, const SceGxmColorSurface *color_surface);
+void prefetch_first_draw(State &state, const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment, const SceGxmTextureFormat *fragment_formats, const SceGxmColorSurface *color_surface, const GxmRecordState &draw);
+void program_registered(State &state, SceUID thread, Address address, const SceGxmProgram &program);
+void program_unregistered(State &state, Address address);
+void color_surface_created(State &state, SceGxmColorFormat format, uint32_t width, uint32_t height);
 void create(SceGxmSyncObject *sync, State &state);
 void destroy(SceGxmSyncObject *sync, State &state, std::function<void()> dealloc = nullptr);
 void finish(State &state, Context *context);
@@ -202,6 +205,9 @@ const uint32_t *get_texture_palette(const SceGxmTexture &texture, const MemState
 SceGxmTextureBaseFormat get_matching_decompressed_format(SceGxmTextureBaseFormat fmt);
 
 bool is_astc_format(SceGxmTextureBaseFormat base_format);
+
+uint32_t count_see_through_bc1_blocks(const uint8_t *blocks, uint32_t count);
+void convert_bc1_to_astc(uint8_t *astc, const uint8_t *blocks, uint32_t count);
 
 /**
  * \brief Try to resolve Z-order of block compressed texture

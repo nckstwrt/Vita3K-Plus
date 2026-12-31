@@ -3,9 +3,11 @@
 #include <gxm/types.h>
 #include <util/align.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 namespace shader {
 
@@ -68,6 +70,8 @@ constexpr uint16_t upscaled_table_entries(const uint16_t buffer_count) {
     return UPSCALED_BUFFER_ENTRIES * buffer_count + 3;
 }
 
+constexpr uint16_t MAX_LITERALS = 128; // as many as there are sa registers
+
 template <typename T>
 struct UniformBlockExtended {
     T base_block;
@@ -75,9 +79,11 @@ struct UniformBlockExtended {
     uint64_t buffer_addresses[SCE_GXM_REAL_MAX_UNIFORM_BUFFER + 1 + upscaled_table_entries(MAX_UPSCALED_BUFFERS)] = {};
     std::pair<float, float> viewport_ratio[SCE_GXM_MAX_TEXTURE_UNITS] = {};
     std::pair<float, float> viewport_offset[SCE_GXM_MAX_TEXTURE_UNITS] = {};
+    uint32_t literals[MAX_LITERALS] = {};
     bool changed = false;
     uint16_t buffer_count = 0;
     uint16_t texture_count = 0;
+    uint16_t literal_count = 0;
 
     void set_buffer_count(uint16_t new_buffer_count) {
         if (new_buffer_count == buffer_count)
@@ -97,6 +103,15 @@ struct UniformBlockExtended {
 
         changed = true;
         texture_count = new_texture_count;
+    }
+
+    void set_literals(const std::vector<uint32_t> &values) {
+        if (values.size() == literal_count && std::equal(values.begin(), values.end(), literals))
+            return;
+
+        changed = true;
+        literal_count = static_cast<uint16_t>(values.size());
+        std::copy(values.begin(), values.end(), literals);
     }
 
     void set_buffer_address(int idx, uint64_t buffer_address) {
@@ -164,7 +179,15 @@ struct UniformBlockExtended {
         return get_viewport_ratio_offset(buffer_count, texture_count) + texture_count * sizeof(std::pair<float, float>);
     }
 
-    static constexpr uint32_t get_size(const uint16_t buffer_count, const uint16_t texture_count) {
+    // an array of vec4
+    static constexpr uint32_t get_literals_offset(uint16_t buffer_count, uint16_t texture_count) {
+        return align(get_size(buffer_count, texture_count, 0), 16);
+    }
+
+    static constexpr uint32_t get_size(const uint16_t buffer_count, const uint16_t texture_count, const uint16_t literal_count) {
+        if (literal_count > 0)
+            return get_literals_offset(buffer_count, texture_count) + align(literal_count, 4) * sizeof(uint32_t);
+
         uint32_t size = align(sizeof(T), 8);
         size += buffer_count * sizeof(uint64_t);
         size += texture_count * 4 * sizeof(uint32_t);
@@ -172,14 +195,15 @@ struct UniformBlockExtended {
     }
 
     uint32_t get_size() {
-        return get_size(buffer_count, texture_count);
+        return get_size(buffer_count, texture_count, literal_count);
     }
 
     static constexpr uint32_t get_max_size() {
-        return get_size(SCE_GXM_REAL_MAX_UNIFORM_BUFFER + 1, SCE_GXM_MAX_TEXTURE_UNITS);
+        return get_size(sizeof(buffer_addresses) / sizeof(uint64_t), SCE_GXM_MAX_TEXTURE_UNITS, MAX_LITERALS);
     }
 
     void copy_to(uint8_t *buffer) {
+        memcpy(buffer + get_literals_offset(buffer_count, texture_count), literals, literal_count * sizeof(uint32_t));
         memcpy(buffer, &base_block, sizeof(T));
         buffer += align(sizeof(T), 8);
 

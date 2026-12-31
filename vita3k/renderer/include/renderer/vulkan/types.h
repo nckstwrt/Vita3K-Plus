@@ -64,6 +64,7 @@ struct VKTextureCache : public TextureCache {
 
     uint64_t release_all_cached_textures();
     uint64_t release_idle_textures();
+    uint64_t release_unused_textures(uint64_t min_age, uint32_t max_count, const char *why);
 
     vk::DeviceSize memory_budget = 0;
     // the budget the memory pressure check grows back to
@@ -82,7 +83,13 @@ struct VKTextureCache : public TextureCache {
     // evict down to three quarters of what is cached lower the budget to it and free what earlier frames released
     void recover_texture_memory();
     // once a second shrink the budget when the system's available memory is under an eighth of its RAM
+    // and while the system moves memory to its swap drop the textures that were not used for 10 seconds
     void relieve_memory_pressure();
+    std::array<uint64_t, 10> frame_of_second{};
+    uint32_t seconds_seen = 0;
+    uint64_t swap_used_kib = 0;
+    std::chrono::steady_clock::time_point swapping_until{};
+    uint64_t unused_frames() const;
 
     TextureStagingBuffer staging_buffers[NB_TEXTURE_STAGING_BUFFERS];
     uint32_t staging_idx = 0;

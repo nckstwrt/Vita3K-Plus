@@ -137,9 +137,19 @@ static bool load_shader(const fs::path &shader_name, char **destination, std::si
     return true;
 }
 
-static Sha256Hash get_shader_hash(const SceGxmProgram &program) {
-    const Sha256Hash hash_bytes = sha256(&program, program.size);
-    return hash_bytes;
+Sha256Hash program_hash(const SceGxmProgram &program, const FeatureState &features) {
+    if (!features.literals_in_draw_data)
+        return sha256(&program, program.size);
+
+    // without its ids and the values that come with the draw
+    const uint8_t *const bytes = reinterpret_cast<const uint8_t *>(&program);
+    std::vector<uint8_t> code(bytes, bytes + program.size);
+    memset(&code[offsetof(SceGxmProgram, binary_guid)], 0, sizeof(program.binary_guid));
+    memset(&code[offsetof(SceGxmProgram, source_guid)], 0, sizeof(program.source_guid));
+    const SceGxmProgramLiteral *const literals = program.literals();
+    for (uint32_t i = 0; i < shader::literals_in_draw_data(program, features); i++)
+        memset(&code[reinterpret_cast<const uint8_t *>(&literals[i].data) - bytes], 0, sizeof(literals[i].data));
+    return sha256(code.data(), code.size());
 }
 
 template <typename R>
@@ -159,7 +169,7 @@ static R load_shader_generic(const fs::path &shader_path) {
 
 static shader::GeneratedShader load_shader_generic(shader::Target target, const SceGxmProgram &program, const FeatureState &features, const shader::Hints &hints, bool maskupdate, const fs::path &shader_cache_path, const fs::path &shaderlog_path, const char *shader_type_str, const std::string &shader_version, bool shader_cache) {
     // TODO: no need to recompute the hash here
-    const std::string hash_text = hex_string(get_shader_hash(program));
+    const std::string hash_text = hex_string(program_hash(program, features));
     // Set Shader Hash with Version
     const std::string hash_hex_ver = fmt::format("{}-{}", shader_version, hash_text);
     const auto get_shader_path = [&](const char *ext) {

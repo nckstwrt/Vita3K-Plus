@@ -22,6 +22,8 @@ add_library(
 	src/vulkan/gpu_trace.cpp
 	src/vulkan/gxm_to_vulkan.cpp
 	src/vulkan/pipeline_cache.cpp
+	src/vulkan/prepared_shaders.cpp
+	src/vulkan/registered_pairs.cpp
 	src/vulkan/renderer.cpp
 	src/vulkan/scene.cpp
 	src/vulkan/overlay_renderer.cpp
@@ -31,6 +33,7 @@ add_library(
 	src/vulkan/sync_state.cpp
 	src/vulkan/texture.cpp
 
+	src/texture/bc1_astc.cpp
 	src/texture/cache.cpp
 	src/texture/format.cpp
 	src/texture/palette.cpp
@@ -50,7 +53,7 @@ add_library(
 
 target_include_directories(renderer PUBLIC include)
 target_link_libraries(renderer PUBLIC display mem stb shader glutil threads config util vkutil overlay)
-target_link_libraries(renderer PRIVATE dialog ddspp SDL3::SDL3 stb ffmpeg xxHash::xxhash concurrentqueue)
+target_link_libraries(renderer PRIVATE dialog ddspp SDL3::SDL3 stb ffmpeg xxHash::xxhash concurrentqueue miniz)
 
 if(ANDROID)
 	target_link_libraries(renderer PRIVATE android adrenotools)
