@@ -29,6 +29,8 @@
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceAppMgrUser);
 
+static constexpr int SCE_APPMGR_ERROR_SAVEDATA_NO_SPACE_FS = 0x8080108D;
+
 struct SceAppMgrSaveDataDataDelete {
     int size;
     unsigned int slotId;
@@ -592,10 +594,11 @@ EXPORT(int, sceAppMgrSaveDataDataSave, Ptr<SceAppMgrSaveDataData> data) {
             if (files[i].buf) {
                 fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
                 if (fd < 0)
-                    break;
+                    return fd;
                 seek_file(fd, static_cast<int>(files[i].offset), SCE_SEEK_SET, emuenv.io, export_name);
-                write_file(fd, files[i].buf.get(emuenv.mem), files[i].bufSize, emuenv.io, export_name);
-                close_file(emuenv.io, fd, export_name);
+                const int written = write_file_from_guest(emuenv.mem, files[i].buf.address(), emuenv.io, fd, files[i].bufSize, -1, export_name);
+                if (close_file(emuenv.io, fd, export_name) != 0 || written != static_cast<int>(files[i].bufSize))
+                    return RET_ERROR(SCE_APPMGR_ERROR_SAVEDATA_NO_SPACE_FS);
             }
             fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_APPEND, emuenv.vita_fs_path, export_name);
             if (fd < 0)
@@ -607,12 +610,11 @@ EXPORT(int, sceAppMgrSaveDataDataSave, Ptr<SceAppMgrSaveDataData> data) {
         default:
             fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
             if (fd < 0)
-                break;
+                return fd;
             seek_file(fd, static_cast<int>(files[i].offset), SCE_SEEK_SET, emuenv.io, export_name);
-            if (files[i].buf.get(emuenv.mem)) {
-                write_file(fd, files[i].buf.get(emuenv.mem), files[i].bufSize, emuenv.io, export_name);
-            }
-            close_file(emuenv.io, fd, export_name);
+            const int written = files[i].buf ? write_file_from_guest(emuenv.mem, files[i].buf.address(), emuenv.io, fd, files[i].bufSize, -1, export_name) : 0;
+            if (close_file(emuenv.io, fd, export_name) != 0 || (files[i].buf && written != static_cast<int>(files[i].bufSize)))
+                return RET_ERROR(SCE_APPMGR_ERROR_SAVEDATA_NO_SPACE_FS);
             break;
         }
     }

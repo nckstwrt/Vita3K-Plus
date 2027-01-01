@@ -166,11 +166,13 @@ EXPORT(int, _sceIoPreadAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(SceSSize, _sceIoPwrite, SceUID fd, const void *buf, SceSize nbyte, SceOff offset) {
+EXPORT(SceSSize, _sceIoPwrite, SceUID fd, Ptr<const void> buf, SceSize nbyte, SceOff offset) {
     TRACY_FUNC(_sceIoPwrite, fd, buf, nbyte, offset);
+    if (offset < 0)
+        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
     start_preempt_file_call(export_name);
     core_lock_release_for_block();
-    return write_file_at(fd, buf, nbyte, offset, emuenv.io, export_name);
+    return write_file_from_guest(emuenv.mem, buf.address(), emuenv.io, fd, nbyte, offset, export_name);
 }
 
 EXPORT(int, _sceIoPwriteAsync) {
@@ -360,11 +362,11 @@ EXPORT(int, sceIoSyncByFdAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoWrite, const SceUID fd, const void *data, const SceSize size) {
+EXPORT(int, sceIoWrite, const SceUID fd, Ptr<const void> data, const SceSize size) {
     TRACY_FUNC(sceIoWrite, fd, data, size);
     start_preempt_file_call(export_name);
     core_lock_release_for_block();
-    return write_file(fd, data, size, emuenv.io, export_name);
+    return write_file_from_guest(emuenv.mem, data.address(), emuenv.io, fd, size, -1, export_name);
 }
 
 EXPORT(int, sceIoWriteAsync) {

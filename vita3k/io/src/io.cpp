@@ -816,6 +816,27 @@ int write_file(SceUID fd, const void *data, const SceSize size, const IOState &i
     return IO_ERROR(SCE_ERROR_ERRNO_EBADFD);
 }
 
+int write_file_from_guest(MemState &mem, Address src, IOState &io, SceUID fd, SceSize size, SceOff offset, const char *export_name) {
+    const auto write_from = [&](const void *host) {
+        return offset < 0 ? write_file(fd, host, size, io, export_name) : write_file_at(fd, host, size, offset, io, export_name);
+    };
+    if (src == 0 || size == 0 || !is_valid_addr_range(mem, src, src + size))
+        return write_from(Ptr<const void>(src).get(mem));
+
+    std::vector<uint8_t> copy(size);
+    {
+        const std::shared_lock<std::shared_mutex> transition_lock(mem.external_transition_mutex);
+        uint32_t off = 0;
+        while (off < size) {
+            const Address cur = src + off;
+            const uint32_t chunk = std::min<uint32_t>(size - off, static_cast<uint32_t>(KiB(4) - (cur & 0xFFFu)));
+            memcpy(copy.data() + off, Ptr<const uint8_t>(cur).get(mem), chunk);
+            off += chunk;
+        }
+    }
+    return write_from(copy.data());
+}
+
 int truncate_file(const SceUID fd, unsigned long long length, const IOState &io, const char *export_name) {
     if (fd < 0)
         return IO_ERROR(SCE_ERROR_ERRNO_EBADFD);
@@ -1001,10 +1022,13 @@ int close_file(IOState &io, const SceUID fd, const char *export_name) {
 
     LOG_TRACE_IF(log_file_op, "{}: Closing file fd: {}", export_name, log_hex(fd));
 
+    const auto file = io.std_files.find(fd);
+    const bool complete = file == io.std_files.end() || !(file->second.get_open_mode() & SCE_O_WRONLY) || fflush(file->second.get_file_pointer()) == 0;
+
     io.tty_files.erase(fd);
     io.std_files.erase(fd);
 
-    return 0;
+    return complete ? 0 : IO_ERROR(SCE_ERROR_ERRNO_ENOSPC);
 }
 
 int remove_file(IOState &io, const char *file, const fs::path &vita_fs_path, const char *export_name) {

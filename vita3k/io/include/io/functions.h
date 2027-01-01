@@ -74,6 +74,7 @@ int effective_file_loading_delay(int configured, const IOState &io);
 void iodiag_log_read_dst(const char *kind, SceUID fd, SceOff offset, SceSize nbyte, int result, Address dst, const char *block, const char *thread);
 int write_file_at(SceUID fd, const void *data, SceSize size, SceOff offset, IOState &io, const char *export_name);
 int write_file(SceUID fd, const void *data, SceSize size, const IOState &io, const char *export_name);
+int write_file_from_guest(MemState &mem, Address src, IOState &io, SceUID fd, SceSize size, SceOff offset, const char *export_name);
 int truncate_file(SceUID fd, unsigned long long length, const IOState &io, const char *export_name);
 SceOff seek_file(SceUID fd, SceOff offset, SceIoSeekMode whence, IOState &io, const char *export_name);
 SceOff tell_file(IOState &io, const SceUID fd, const char *export_name);
