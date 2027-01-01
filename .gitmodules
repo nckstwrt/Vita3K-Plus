@@ -25,7 +25,8 @@
 	url = https://github.com/Vita3K/libfat16
 [submodule "external/printf"]
 	path = external/printf
-	url = https://github.com/Vita3K/printf
+	url = https://github.com/nckstwrt/printf.git
+	branch = vita3k-plus
 [submodule "external/pugixml"]
 	path = external/pugixml
 	url = https://github.com/zeux/pugixml
@@ -59,13 +60,15 @@
 	url = https://github.com/Cyan4973/xxHash
 [submodule "external/dynarmic"]
 	path = external/dynarmic
-	url = https://github.com/Vita3K/dynarmic.git
+	url = https://github.com/nckstwrt/dynarmic.git
+	branch = vita3k-plus
 [submodule "external/fmt"]
 	path = external/fmt
 	url = https://github.com/fmtlib/fmt.git
 [submodule "external/LibAtrac9"]
 	path = external/LibAtrac9
-	url = https://github.com/Vita3K/LibAtrac9.git
+	url = https://github.com/nckstwrt/LibAtrac9.git
+	branch = vita3k-plus
 [submodule "external/tracy"]
 	path = external/tracy
 	url = https://github.com/wolfpld/tracy.git

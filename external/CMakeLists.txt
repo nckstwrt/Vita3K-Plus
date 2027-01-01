@@ -129,6 +129,10 @@ set(DYNARMIC_NO_BUNDLED_FMT ON CACHE BOOL "")
 set(DYNARMIC_FRONTENDS "A32" CACHE STRING "")
 add_subdirectory(dynarmic)
 
+if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+	target_compile_options(dynarmic PRIVATE /Ob2)
+endif()
+
 if(MSVC)
 	if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 		get_target_property(MCL_COMPILE_OPTIONS mcl COMPILE_OPTIONS)
