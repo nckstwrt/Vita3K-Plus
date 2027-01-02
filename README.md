@@ -37,6 +37,7 @@ https://github.com/nckstwrt/Vita3K-Plus/releases
 - **Modnation Racer** - Fixes boost flames rendering and shadows
 - **Shin Gundam Musou** - Fix for planet rendering
 - **Gundam Seed** - Black rendering effect fix
+- **Gundam Breaker 3** - Fixed saved games on Android
 - **Deus Ex: The Fall** - Trigger and graphics fixes
 - **Need For Speed: Most Wanted** - Fix fences not being transparent
 - **RESOGUN** - Graphics fixes
