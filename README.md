@@ -21,7 +21,7 @@ https://github.com/nckstwrt/Vita3K-Plus/releases
 
 ## Enhancements
 
-# v1.5 - Not yet released
+# v1.5 - Released 2nd Januart 2027
 - **Killzone** - Pipeline stutters reduced significantly on high-end devices
 - **Gravity Rush** - Graphics fixes
 - **Ninja Gaiden Sigma** - Fix for Rachel's hair not rendering
