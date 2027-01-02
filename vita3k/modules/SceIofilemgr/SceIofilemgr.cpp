@@ -17,8 +17,16 @@
 
 #include "SceIofilemgr.h"
 
+#include <cpu/functions.h>
 #include <io/functions.h>
+#include <kernel/state.h>
+#include <kernel/thread/thread_state.h>
 #include <kernel/types.h>
+
+#include <string_view>
+
+#include <chrono>
+#include <thread>
 
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceIofilemgr);
@@ -116,8 +124,11 @@ EXPORT(int, _sceIoOpen, const char *file, const int flags, const SceMode mode) {
     if (file == nullptr) {
         return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
     }
-    LOG_INFO("Opening file: {}", file);
-    return open_file(emuenv.io, file, flags, emuenv.vita_fs_path, export_name);
+    start_preempt_file_call(export_name);
+    core_lock_release_for_block();
+    const auto opened_fd = open_file(emuenv.io, file, flags, emuenv.vita_fs_path, export_name);
+    LOG_TRACE("Opening file: {} -> {}", file, opened_fd < 0 ? fmt::format("FAILED {}", log_hex(static_cast<uint32_t>(opened_fd))) : fmt::format("fd {}", opened_fd));
+    return opened_fd;
 }
 
 EXPORT(int, _sceIoOpenAsync) {
@@ -125,9 +136,29 @@ EXPORT(int, _sceIoOpenAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoPread) {
-    TRACY_FUNC(_sceIoPread);
-    return UNIMPLEMENTED();
+// guest call stack for reads of one filename
+static constexpr const char *watched_read_file_fragment = nullptr;
+
+EXPORT(SceSSize, _sceIoPread, SceUID fd, Ptr<void> buf, SceSize nbyte, SceOff offset) {
+    TRACY_FUNC(_sceIoPread, fd, buf, nbyte, offset);
+    if (offset < 0)
+        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
+    if (watched_read_file_fragment && *watched_read_file_fragment) {
+        const auto file = emuenv.io.std_files.find(fd);
+        if (file != emuenv.io.std_files.end() && std::string_view(file->second.get_vita_loc()).find(watched_read_file_fragment) != std::string_view::npos) {
+            const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+            LOG_ERROR("[CUESTACK] pread {} off={} size={} thread='{}' guest stack:\n{}",
+                watched_read_file_fragment, offset, nbyte, thread ? thread->name : "?",
+                thread ? thread->log_stack_traceback() : std::string("?"));
+        }
+    }
+    start_preempt_file_call(export_name);
+    core_lock_release_for_block();
+    const int pread_result = read_file_into_guest(emuenv.mem, buf.address(), emuenv.io, fd, nbyte, offset, export_name);
+    iodiag_log_read_dst("pread", fd, offset, nbyte, pread_result, buf.address(),
+        mem_name(buf.address(), emuenv.mem),
+        [&]() { const ThreadStatePtr t = emuenv.kernel.get_thread(thread_id); return t ? t->name.c_str() : "?"; }());
+    return pread_result;
 }
 
 EXPORT(int, _sceIoPreadAsync) {
@@ -135,9 +166,11 @@ EXPORT(int, _sceIoPreadAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoPwrite) {
-    TRACY_FUNC(_sceIoPwrite);
-    return UNIMPLEMENTED();
+EXPORT(SceSSize, _sceIoPwrite, SceUID fd, const void *buf, SceSize nbyte, SceOff offset) {
+    TRACY_FUNC(_sceIoPwrite, fd, buf, nbyte, offset);
+    start_preempt_file_call(export_name);
+    core_lock_release_for_block();
+    return write_file_at(fd, buf, nbyte, offset, emuenv.io, export_name);
 }
 
 EXPORT(int, _sceIoPwriteAsync) {
@@ -270,9 +303,21 @@ EXPORT(int, sceIoLseek32, const SceUID fd, const int32_t offset, const SceIoSeek
     return static_cast<int>(seek_file(fd, offset, whence, emuenv.io, export_name));
 }
 
-EXPORT(int, sceIoRead, const SceUID fd, void *data, const SceSize size) {
+EXPORT(int, sceIoRead, const SceUID fd, Ptr<void> data, const SceSize size) {
     TRACY_FUNC(sceIoRead, fd, data, size);
-    return read_file(data, emuenv.io, fd, size, export_name);
+    const int loading_delay = effective_file_loading_delay(emuenv.cfg.current_config.file_loading_delay, emuenv.io);
+    if (loading_delay > 0) {
+        const uint32_t delay_us = loading_delay * 1000 + size / 20;
+        guest_sched_release_for_block();
+        std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+    }
+    start_preempt_file_call(export_name);
+    core_lock_release_for_block();
+    const int diag_result = read_file_into_guest(emuenv.mem, data.address(), emuenv.io, fd, size, -1, export_name);
+    iodiag_log_read_dst("read", fd, -1, size, diag_result, data.address(),
+        mem_name(data.address(), emuenv.mem),
+        [&]() { const ThreadStatePtr t = emuenv.kernel.get_thread(thread_id); return t ? t->name.c_str() : "?"; }());
+    return diag_result;
 }
 
 EXPORT(int, sceIoReadAsync) {
@@ -317,6 +362,8 @@ EXPORT(int, sceIoSyncByFdAsync) {
 
 EXPORT(int, sceIoWrite, const SceUID fd, const void *data, const SceSize size) {
     TRACY_FUNC(sceIoWrite, fd, data, size);
+    start_preempt_file_call(export_name);
+    core_lock_release_for_block();
     return write_file(fd, data, size, emuenv.io, export_name);
 }
 

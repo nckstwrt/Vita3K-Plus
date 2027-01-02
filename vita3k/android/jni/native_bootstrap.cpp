@@ -26,11 +26,14 @@
 #include <config/version.h>
 #include <modules/module_parent.h>
 #include <renderer/functions.h>
+#include <util/android_driver.h>
 #include <util/log.h>
+#include <util/mem_snapshot.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <span>
 #include <vector>
@@ -61,6 +64,7 @@ bool initialize_session(const fs::path &storage_path, Root &root_paths, std::uni
         root_paths.set_shared_path(storage_path);
         root_paths.set_cache_path(storage_path / "cache" / "");
         root_paths.set_patch_path(storage_path / "patch" / "");
+        root_paths.set_cheat_path(storage_path / "cheats" / "");
 
         if (!fs::exists(root_paths.get_vita_fs_path()))
             fs::create_directories(root_paths.get_vita_fs_path());
@@ -70,6 +74,7 @@ bool initialize_session(const fs::path &storage_path, Root &root_paths, std::uni
         fs::create_directories(root_paths.get_log_path() / "shaderlog");
         fs::create_directories(root_paths.get_log_path() / "texturelog");
         fs::create_directories(root_paths.get_patch_path());
+        fs::create_directories(root_paths.get_cheat_path());
         fs::create_directories(root_paths.get_shared_path() / "textures");
 
         if (logging::init(root_paths, true) != Success)
@@ -89,6 +94,25 @@ bool initialize_session(const fs::path &storage_path, Root &root_paths, std::uni
         }
 
         fs::create_directories(cfg.get_vita_fs_path());
+
+#ifdef NDEBUG
+        const char *build_kind = "release/optimized (NDEBUG)";
+#else
+        const char *build_kind = "debug/unoptimized";
+#endif
+        LOG_INFO("BUILD IDENTITY: {} | compiled {} {} (this TU)", build_kind, __DATE__, __TIME__);
+        android_driver::log_device_identity();
+        mem_diag::log_memory_snapshot("session-start");
+
+        // Adreno 6xx Turnip: LRZ fast clear leaves stale early-depth data after a depth clear
+        std::string tu_debug = cfg.tu_debug;
+        const bool add_nolrzfc = android_driver::is_adreno_6xx() && tu_debug.find("nolrz") == std::string::npos;
+        if (add_nolrzfc)
+            tu_debug += tu_debug.empty() ? "nolrzfc" : ",nolrzfc";
+        if (!tu_debug.empty()) {
+            setenv("TU_DEBUG", tu_debug.c_str(), 1);
+            LOG_INFO("TU_DEBUG set to '{}' for the Turnip driver{}", tu_debug, add_nolrzfc ? " (nolrzfc added: Adreno 6xx LRZ fast clear breaks depth tests)" : "");
+        }
 
         if (!app::init(*emuenv, cfg, root_paths)) {
             LOG_ERROR("Failed to initialise emulated environment.");
@@ -155,6 +179,44 @@ JNIEXPORT jboolean JNICALL
 Java_org_vita3k_emulator_NativeLib_prepareFrontend(JNIEnv *, jclass) {
     return prepare_frontend_runtime() ? JNI_TRUE : JNI_FALSE;
 }
+JNIEXPORT void JNICALL
+Java_org_vita3k_emulator_NativeLib_onTrimMemory(JNIEnv *, jclass, jint level) {
+    // Android is warning it may reclaim memory and/or kill us
+    LOG_INFO("[ANDROID MEMORY] onTrimMemory level={} - OS under memory pressure, an OOM kill may follow", static_cast<int>(level));
+    mem_diag::log_memory_snapshot("onTrimMemory");
+    logging::flush();
+
+    constexpr int trim_running_low = 10;
+    if (static_cast<int>(level) < trim_running_low)
+        return;
+
+    // Hand the request to the render thread - it owns every GPU object involved. Keep the highest
+    // level seen until it is serviced.
+    EmuEnvState *emuenv = android_session_state().emuenv.get();
+    if (!emuenv || !emuenv->renderer)
+        return;
+    std::atomic<int> &pending = emuenv->renderer->memory_trim_level;
+    int seen = pending.load(std::memory_order_relaxed);
+    while (static_cast<int>(level) > seen
+        && !pending.compare_exchange_weak(seen, static_cast<int>(level), std::memory_order_relaxed))
+        ;
+}
+
+JNIEXPORT void JNICALL
+Java_org_vita3k_emulator_NativeLib_logDiagnostics(JNIEnv *env, jclass, jstring text_str) {
+    const std::string text = jstring_to_string(env, text_str);
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t end = text.find('\n', start);
+        const std::string line = text.substr(start, (end == std::string::npos) ? std::string::npos : end - start);
+        if (!line.empty())
+            LOG_INFO("[ANDROID DIAG] {}", line);
+        if (end == std::string::npos)
+            break;
+        start = end + 1;
+    }
+    logging::flush();
+}
 
 JNIEXPORT jboolean JNICALL
 Java_org_vita3k_emulator_NativeLib_init(JNIEnv *env, jclass, jstring storage_path_str) {
@@ -175,6 +237,23 @@ Java_org_vita3k_emulator_NativeLib_init(JNIEnv *env, jclass, jstring storage_pat
     session.root_paths = std::move(root_paths);
     session.emuenv = std::move(emuenv);
     session.app_session_controller = std::make_unique<app::AppSessionController>(*session.emuenv);
+
+    if (jclass diag_class = env->FindClass("org/vita3k/emulator/AndroidDiagnostics")) {
+        const jmethodID diag_method = env->GetStaticMethodID(diag_class, "logStartupDiagnostics", "()V");
+        if (diag_method != nullptr)
+            env->CallStaticVoidMethod(diag_class, diag_method);
+        else
+            LOG_ERROR("[ANDROID DIAG] logStartupDiagnostics method not found - exit-reason reporting is broken");
+        if (env->ExceptionCheck()) {
+            LOG_ERROR("[ANDROID DIAG] logStartupDiagnostics threw - exit-reason reporting is broken");
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(diag_class);
+    } else {
+        LOG_ERROR("[ANDROID DIAG] AndroidDiagnostics class not found (R8-stripped? check proguard-rules.pro) - exit-reason reporting is broken");
+        if (env->ExceptionCheck())
+            env->ExceptionClear();
+    }
 
     LOG_INFO("Vita3K Android initialised.");
     return JNI_TRUE;

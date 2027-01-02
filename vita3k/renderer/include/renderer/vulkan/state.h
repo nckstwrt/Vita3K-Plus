@@ -26,11 +26,14 @@
 #include <renderer/vulkan/surface_cache.h>
 #include <renderer/vulkan/types.h>
 
-#include <chrono>
+#include <mutex>
+#include <unordered_map>
 
 struct Config;
 
 namespace renderer::vulkan {
+
+inline constexpr bool enable_depth_clamp = true; // Warning: also disables near clipping (Vulkan couples them)
 
 enum class LinuxSurfaceType {
     Unknown,
@@ -100,6 +103,33 @@ struct VKState : public renderer::State {
 
     // only used when memory mapping is enabled
     std::map<Address, MappedMemory, std::greater<Address>> mapped_memories;
+    uint64_t submit_serial = 0;
+    std::atomic<uint64_t> completed_serial{ 0 };
+
+#ifdef __ANDROID__
+    struct CachedNativeBuffer {
+        MappedMemory mapping;
+        void *mapped_location;
+    };
+    std::unordered_map<uint64_t, CachedNativeBuffer> native_buffer_cache;
+    uint64_t native_buffer_cache_bytes = 0;
+    void release_cached_native_buffer(CachedNativeBuffer &cached);
+    void trim_native_buffer_cache(uint64_t budget);
+#endif
+    struct DormantMapping {
+        MappedMemory mapping;
+        uint64_t stamp; // monotonically increasing; lowest = least recently made dormant (LRU eviction)
+    };
+    std::map<Address, DormantMapping> dormant_mappings;
+    uint64_t dormant_bytes = 0;
+    uint64_t dormant_stamp = 0;
+    bool dormant_trim_requested = false;
+    bool make_dormant(Address address);
+    bool promote_dormant(Address address, uint32_t size);
+    void teardown_dormant(MemState &mem, Address address);
+    Address oldest_dormant() const;
+    std::vector<Address> dormant_overlapping(Address start, Address end) const;
+
     // used with double buffer memory trapping
     BufferTrapping buffer_trapping;
     // modify the behavior of trapping on vertex buffers if there are shader stores
@@ -107,19 +137,32 @@ struct VKState : public renderer::State {
 
     // queue where we put requests that need to wait for the GPU
     Queue<WaitThreadRequest> request_queue;
+    std::thread gpu_request_wait_thread;
 
     vkutil::Image default_image;
+    vkutil::Image default_raw_image;
     vkutil::Buffer default_buffer;
 
     bool support_fsr = false;
     // support for the VK_KHR_uniform_buffer_standard_layout extension, needed for memory mapping and texture viewport
     bool support_standard_layout = false;
     bool support_rasterized_order_access = false;
+    // VK_EXT_pipeline_creation_cache_control (a pipeline can be requested from the driver cache without compiling it)
+    bool support_pipeline_cache_control = false;
+    bool is_mesa_turnip = false;
+    // Turnip Adreno 6xx fix: a draw that switches pipeline waits for the draws before it
+    bool wait_on_pipeline_switch = false;
+    // bound guest write-backs to the render-target extent the surface was rendered with
+    bool surface_sync_clamp_rt = true;
     LinuxSurfaceType linux_surface_type = LinuxSurfaceType::Unknown;
 
 #ifdef __ANDROID__
     bool support_android_buffer_import = false;
     bool support_unix_fd_import = false;
+    // set before create(): this session runs on the system driver whatever custom driver is selected
+    bool ignore_custom_driver = false;
+    // set by create() when the selected custom driver could not make the swapchain (its objects are already freed)
+    bool custom_driver_cannot_present = false;
 #endif
 
     VKState(int gpu_idx);
@@ -146,6 +189,7 @@ struct VKState : public renderer::State {
     void set_async_compilation(bool enable) override;
 
     bool map_memory(MemState &mem, Ptr<void> address, uint32_t size) override;
+    bool map_memory_page_table_fallback(MemState &mem, Ptr<void> address, uint32_t size);
     void unmap_memory(MemState &mem, Ptr<void> address) override;
     // return the matching buffer and offset for the memory location
     std::tuple<vk::Buffer, uint32_t> get_matching_mapping(const Ptr<void> address);
@@ -154,12 +198,21 @@ struct VKState : public renderer::State {
 #ifdef __ANDROID__
     bool support_custom_drivers() override;
     void set_turbo_mode(bool set) override;
+    void cleanup_failed_create();
 #endif
     std::string_view get_gpu_name() override;
     uint32_t get_gpu_version() override;
 
     void precompile_shader(const ShadersHash &hash) override;
     void preclose_action() override;
+    void wait_gpu_idle() override;
+    void start_gpu_request_wait_thread(const MemState &mem);
+    void stop_gpu_request_wait_thread();
+    void wait_thread_function(const MemState &mem);
+    uint32_t diag_pipelines_created() const override { return pipeline_cache.pipelines_created.load(std::memory_order_relaxed); }
+
+    // dumps the resolved device/driver/feature configuration to the log, once, from late_init
+    void log_gpu_configuration(const Config &cfg);
 
     inline FrameObject &frame() {
         return frames[current_frame_idx];

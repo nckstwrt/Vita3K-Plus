@@ -20,6 +20,7 @@
 #include <audio/state.h>
 #include <codec/state.h>
 #include <kernel/state.h>
+#include <kernel/thread/thread_state.h>
 #include <util/lock_and_find.h>
 #include <util/tracy.h>
 
@@ -27,6 +28,9 @@ TRACY_MODULE_NAME(SceAudiodecUser);
 
 enum {
     SCE_AUDIODEC_ERROR_API_FAIL = 0x807F0000,
+    SCE_AUDIODEC_ERROR_INVALID_TYPE = 0x807F0002,
+    SCE_AUDIODEC_AT9_ERROR_INVALID_CONFIG = 0x807F2001,
+    SCE_AUDIODEC_ERROR_INVALID_POINTER = 0x807F0004,
     SCE_AUDIODEC_ERROR_NOT_INITIALIZED = 0x807F0005,
     SCE_AUDIODEC_ERROR_INVALID_HANDLE = 0x807F0009,
     SCE_AUDIODEC_ERROR_NOT_HANDLE_IN_USE = 0x807F000A,
@@ -153,7 +157,7 @@ static int create_decoder(EmuEnvState &emuenv, SceAudiodecCtrl *ctrl, SceAudiode
         state->decoders[handle] = decoder;
 
         info.channels = decoder->get(DecoderQuery::CHANNELS);
-        info.bit_rate = decoder->get(DecoderQuery::BIT_RATE);
+        info.bit_rate = (decoder->get(DecoderQuery::BIT_RATE) + 500) / 1000;
         info.sample_rate = decoder->get(DecoderQuery::SAMPLE_RATE);
         info.super_frame_size = decoder->get(DecoderQuery::AT9_SUPERFRAME_SIZE);
         info.frames_in_super_frame = decoder->get(DecoderQuery::AT9_FRAMES_IN_SUPERFRAME);
@@ -164,7 +168,7 @@ static int create_decoder(EmuEnvState &emuenv, SceAudiodecCtrl *ctrl, SceAudiode
     }
     case SCE_AUDIODEC_TYPE_AAC: {
         SceAudiodecInfoAac &info = ctrl->info.get(emuenv.mem)->aac;
-        DecoderPtr decoder = std::make_shared<AacDecoderState>(info.sample_rate, info.channels);
+        DecoderPtr decoder = std::make_shared<AacDecoderState>(info.sample_rate, info.channels, info.is_sbr != 0);
         state->decoders[handle] = decoder;
 
         ctrl->es_size_max = SCE_AUDIODEC_AAC_MAX_ES_SIZE;
@@ -256,11 +260,13 @@ static int decode_audio_frames(EmuEnvState &emuenv, const char *export_name, Sce
 
 EXPORT(int, sceAudiodecDecode, SceAudiodecCtrl *ctrl) {
     TRACY_FUNC(sceAudiodecDecode, ctrl);
+    note_audio_thread(emuenv.kernel, thread_id, export_name);
     return decode_audio_frames(emuenv, export_name, ctrl, 1);
 }
 
 EXPORT(int, sceAudiodecDecodeNFrames, SceAudiodecCtrl *ctrl, SceUInt32 nFrames) {
     TRACY_FUNC(sceAudiodecDecodeNFrames, ctrl, nFrames);
+    note_audio_thread(emuenv.kernel, thread_id, export_name);
     return decode_audio_frames(emuenv, export_name, ctrl, nFrames);
 }
 
@@ -294,10 +300,38 @@ EXPORT(int, sceAudiodecDeleteDecoderResident) {
     return UNIMPLEMENTED();
 }
 
+static uint32_t get_at9_factor(uint32_t config_data) {
+    const uint32_t value = ((config_data >> 8) & 0xF) >> 1;
+    if (value == 0)
+        return 1;
+    if (value == 1 || value == 2)
+        return 2;
+    return 0;
+}
+
 EXPORT(int, sceAudiodecGetContextSize, SceAudiodecCtrl *pCtrl, SceAudiodecCodec codecType) {
     TRACY_FUNC(sceAudiodecGetContextSize, pCtrl, codecType);
-    STUBBED("fake size");
-    return 53;
+    if (!pCtrl)
+        return RET_ERROR(SCE_AUDIODEC_ERROR_INVALID_POINTER);
+
+    switch (codecType) {
+    case SCE_AUDIODEC_TYPE_AT9: {
+        const SceAudiodecInfo *info = pCtrl->info.get(emuenv.mem);
+        if (!info)
+            return RET_ERROR(SCE_AUDIODEC_ERROR_INVALID_POINTER);
+        const uint32_t at9_factor = get_at9_factor(info->at9.config_data);
+        if (at9_factor == 0)
+            return RET_ERROR(SCE_AUDIODEC_AT9_ERROR_INVALID_CONFIG);
+        return 0x400 * at9_factor + 0x400;
+    }
+    case SCE_AUDIODEC_TYPE_AAC:
+        return 0x18000;
+    case SCE_AUDIODEC_TYPE_MP3:
+    case SCE_AUDIODEC_TYPE_CELP:
+        return 0;
+    default:
+        return RET_ERROR(SCE_AUDIODEC_ERROR_INVALID_TYPE);
+    }
 }
 
 EXPORT(int, sceAudiodecGetInternalError) {
@@ -352,7 +386,7 @@ EXPORT(int, sceAudiodecPartlyDecode, SceAudiodecCtrl *ctrl, SceUInt32 samples_of
         decoder->receive(temp_storage.data() + old_size, &size);
     }
 
-    memcpy(pcm_data + samples_offset * bytes_per_sample, temp_storage.data() + samples_offset * bytes_per_sample, samples_to_decode * bytes_per_sample);
+    memcpy(pcm_data, temp_storage.data() + samples_offset * bytes_per_sample, samples_to_decode * bytes_per_sample);
 
     return 0;
 }

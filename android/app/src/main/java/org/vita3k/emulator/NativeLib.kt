@@ -18,6 +18,8 @@ object NativeLib {
 
     // --- Initialization ---
     external fun prepareFrontend(): Boolean
+    external fun onTrimMemory(level: Int)
+    external fun logDiagnostics(text: String)
     external fun init(storagePath: String): Boolean
     external fun isInitialized(): Boolean
     external fun isOfficialBuild(): Boolean
@@ -35,6 +37,11 @@ object NativeLib {
     external fun performAppAction(titleId: String, actionBit: Int): Boolean
     /** Returns a bitmask of available actions for the given title (AppActionMask bits). */
     external fun getAppActionAvailabilityMask(titleId: String): Int
+    /**
+     * Clears the shader cache for every title. Returns false when there was nothing to
+     * delete. The per-title equivalent is AppAction.DELETE_SHADER_CACHE.
+     */
+    external fun clearShaderCache(): Boolean
 
     // --- Firmware / Info ---
     external fun getAppVersion(): String
@@ -58,6 +65,8 @@ object NativeLib {
      * @param forceReinstall If true, silently reinstalls if already present (no prompt).
      */
     external fun installArchive(path: String, callback: InstallCallback, forceReinstall: Boolean): Boolean
+    /** Returns the indices of the archives in install order (games before archives that only hold updates). */
+    external fun archiveInstallOrder(paths: Array<String>): IntArray
     /** Copies a .rif or .bin license file. */
     external fun copyLicense(path: String): Boolean
     /** Creates and installs a license from a zRIF key. */
@@ -68,14 +77,14 @@ object NativeLib {
     external fun convertRifToZrif(path: String): String
 
     // --- Settings / Config ---
-    /** Returns the current global EmulatorConfig (all CurrentConfig + global fields). */
-    external fun getGlobalConfig(): EmulatorConfig
+    /** Returns the current global EmulatorConfig (all CurrentConfig + global fields), or null before the core is initialised. */
+    external fun getGlobalConfig(): EmulatorConfig?
     /** Returns the currently active emulated storage folder path. */
     external fun getCurrentEmulatorPath(): String
     /** Updates the active emulated storage folder path without changing the app storage root. */
     external fun setCurrentEmulatorPath(path: String): Boolean
-    /** Returns a fresh EmulatorConfig populated with emulator default values. */
-    external fun getDefaultConfig(): EmulatorConfig
+    /** Returns a fresh EmulatorConfig populated with emulator default values, or null if the config class cannot be resolved. */
+    external fun getDefaultConfig(): EmulatorConfig?
     /** Returns true when a per-app custom config file exists for [titleId]. */
     external fun hasCustomConfig(titleId: String): Boolean
     /** Returns the saved custom config for [titleId], or null when none exists. */
@@ -101,6 +110,8 @@ object NativeLib {
     external fun getCustomDriverSupportInfo(customDriverName: String): IntArray
     /** Returns true when the Android custom GPU driver option should be shown on this device. */
     external fun shouldShowCustomDriverOptions(): Boolean
+    /** Returns true when the GPU is an Adreno, the only GPU turbo mode works on. */
+    external fun shouldShowTurboModeOption(): Boolean
     /** Returns the names of the camera devices currently visible to SDL. */
     external fun getAvailableCameras(): Array<String>
     /** Returns a flat array [label0, mask0, label1, mask1, ...] of available ad-hoc addresses. */

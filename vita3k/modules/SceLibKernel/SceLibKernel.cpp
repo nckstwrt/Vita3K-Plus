@@ -29,18 +29,21 @@
 #include <kernel/state.h>
 #include <kernel/sync_primitives.h>
 #include <packages/functions.h>
+#include <string_view>
 
 #include <io/device.h>
 #include <io/io.h>
 #include <io/types.h>
 #include <kernel/types.h>
 #include <rtc/rtc.h>
+#include <set>
 #include <util/lock_and_find.h>
 #include <util/log.h>
 #include <util/tracy.h>
 
 #include <cmath>
 #include <cstdlib>
+#include <mem/functions.h>
 
 enum class TimerFlags : uint32_t {
     FIFO_THREAD = 0x00000000,
@@ -154,9 +157,9 @@ EXPORT(int, sceClibMemcmpConstTime) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(Ptr<void>, sceClibMemcpy, Ptr<void> dst, const void *src, SceSize len) {
+EXPORT(Ptr<void>, sceClibMemcpy, Ptr<void> dst, Ptr<void> src, SceSize len) {
     TRACY_FUNC(sceClibMemcpy, dst, src, len);
-    memcpy(dst.get(emuenv.mem), src, len);
+    memmove_guest(emuenv.mem, dst.address(), src.address(), len); // page-aware in Page Table mode
     return dst;
 }
 
@@ -180,7 +183,7 @@ EXPORT(Ptr<void>, sceClibMemcpy_safe, Ptr<void> dst, const Ptr<void> src, SceSiz
     if (dst.address() == src.address()) {
         LOG_ERROR("sceClibMemcpy({},{},{}) src == dst", log_hex_full(src.address()), log_hex_full(dst.address()), len);
         assert(false);
-        CALL_EXPORT(sceClibMemcpy, dst, src.get(emuenv.mem), len);
+        CALL_EXPORT(sceClibMemcpy, dst, src, len);
         return dst;
     }
     const auto diff = std::abs((int)(src.address() - dst.address()));
@@ -188,13 +191,13 @@ EXPORT(Ptr<void>, sceClibMemcpy_safe, Ptr<void> dst, const Ptr<void> src, SceSiz
         LOG_ERROR("sceClibMemcpy({},{},{}) src/dst overlap", log_hex_full(src.address()), log_hex_full(dst.address()), len);
         assert(false);
     }
-    CALL_EXPORT(sceClibMemcpy, dst, src.get(emuenv.mem), len);
+    CALL_EXPORT(sceClibMemcpy, dst, src, len);
     return dst;
 }
 
-EXPORT(Ptr<void>, sceClibMemmove, Ptr<void> dst, const void *src, SceSize len) {
+EXPORT(Ptr<void>, sceClibMemmove, Ptr<void> dst, Ptr<void> src, SceSize len) {
     TRACY_FUNC(sceClibMemmove, dst, src, len);
-    memmove(dst.get(emuenv.mem), src, len);
+    memmove_guest(emuenv.mem, dst.address(), src.address(), len);
     return dst;
 }
 
@@ -205,7 +208,7 @@ EXPORT(int, sceClibMemmoveChk) {
 
 EXPORT(Ptr<void>, sceClibMemset, Ptr<void> dst, int ch, SceSize len) {
     TRACY_FUNC(sceClibMemset, dst, ch, len);
-    memset(dst.get(emuenv.mem), ch, len);
+    memset_guest(emuenv.mem, dst.address(), ch, len);
     return dst;
 }
 
@@ -452,9 +455,10 @@ EXPORT(int, sceClibVdprintf) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceClibVprintf, const char *fmt, module::vargs args) {
-    TRACY_FUNC(sceClibVprintf, fmt);
+EXPORT(int, sceClibVprintf, const char *fmt, Address list) {
+    TRACY_FUNC(sceClibVprintf, fmt, list);
     const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    module::vargs args(list);
     if (!thread) {
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     }
@@ -628,11 +632,16 @@ EXPORT(SceUID, sceIoOpen, const char *file, const int flags, const SceMode mode)
         return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
     }
 
-    if (emuenv.cfg.current_config.file_loading_delay > 0)
-        std::this_thread::sleep_for(std::chrono::milliseconds(emuenv.cfg.current_config.file_loading_delay));
+    const int loading_delay = effective_file_loading_delay(emuenv.cfg.current_config.file_loading_delay, emuenv.io);
+    if (loading_delay > 0)
+        guest_sched_release_for_block();
+    std::this_thread::sleep_for(std::chrono::milliseconds(loading_delay));
 
-    LOG_INFO("Opening file: {}", file);
-    return open_file(emuenv.io, file, flags, emuenv.vita_fs_path, export_name);
+    start_preempt_file_call(export_name);
+    core_lock_release_for_block();
+    const SceUID opened_fd = open_file(emuenv.io, file, flags, emuenv.vita_fs_path, export_name);
+    LOG_TRACE("Opening file: {} flags=0x{:X} -> {}", file, flags, opened_fd < 0 ? fmt::format("FAILED {}", log_hex(static_cast<uint32_t>(opened_fd))) : fmt::format("fd {}", opened_fd));
+    return opened_fd;
 }
 
 EXPORT(int, sceIoOpenAsync) {
@@ -640,16 +649,20 @@ EXPORT(int, sceIoOpenAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(SceSSize, sceIoPread, SceUID fd, void *buf, SceSize nbyte, SceOff offset) {
+EXPORT(SceSSize, sceIoPread, SceUID fd, Ptr<void> buf, SceSize nbyte, SceOff offset) {
     TRACY_FUNC(sceIoPread, fd, buf, nbyte, offset);
-    auto pos = tell_file(emuenv.io, fd, export_name);
-    if (pos < 0) {
-        return static_cast<SceSSize>(pos);
+    if (offset < 0)
+        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
+
+    const int loading_delay = effective_file_loading_delay(emuenv.cfg.current_config.file_loading_delay, emuenv.io);
+    if (loading_delay > 0) {
+        const uint32_t delay_us = loading_delay * 1000 + nbyte / 20;
+        guest_sched_release_for_block();
+        std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
     }
-    seek_file(fd, offset, SCE_SEEK_SET, emuenv.io, export_name);
-    const auto res = read_file(buf, emuenv.io, fd, nbyte, export_name);
-    seek_file(fd, pos, SCE_SEEK_SET, emuenv.io, export_name);
-    return res;
+    start_preempt_file_call(export_name);
+    core_lock_release_for_block();
+    return read_file_into_guest(emuenv.mem, buf.address(), emuenv.io, fd, nbyte, offset, export_name);
 }
 
 EXPORT(int, sceIoPreadAsync) {
@@ -659,14 +672,9 @@ EXPORT(int, sceIoPreadAsync) {
 
 EXPORT(SceSSize, sceIoPwrite, SceUID fd, const void *buf, SceSize nbyte, SceOff offset) {
     TRACY_FUNC(sceIoPwrite, fd, buf, nbyte, offset);
-    auto pos = tell_file(emuenv.io, fd, export_name);
-    if (pos < 0) {
-        return static_cast<SceSSize>(pos);
-    }
-    seek_file(fd, offset, SCE_SEEK_SET, emuenv.io, export_name);
-    const auto res = write_file(fd, buf, nbyte, emuenv.io, export_name);
-    seek_file(fd, pos, SCE_SEEK_SET, emuenv.io, export_name);
-    return res;
+    start_preempt_file_call(export_name);
+    core_lock_release_for_block();
+    return write_file_at(fd, buf, nbyte, offset, emuenv.io, export_name);
 }
 
 EXPORT(int, sceIoPwriteAsync) {
@@ -1099,9 +1107,42 @@ EXPORT(int, sceKernelBacktrace) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceKernelBacktraceSelf) {
-    TRACY_FUNC(sceKernelBacktraceSelf);
-    return UNIMPLEMENTED();
+struct SceKernelCallFrame {
+    SceUInt32 sp;
+    SceUInt32 pc;
+};
+
+EXPORT(int, sceKernelBacktraceSelf, Ptr<SceKernelCallFrame> pFrames, SceSize maxFrames, Ptr<SceUInt32> pFrameCount, SceUInt32 flags) {
+    TRACY_FUNC(sceKernelBacktraceSelf, pFrames, maxFrames, pFrameCount, flags);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+
+    uint32_t written = 0;
+    const uint32_t frame_cap = std::min<uint32_t>(std::max<uint32_t>(maxFrames, 1), 64);
+    SceKernelCallFrame *const frames = pFrames.get(emuenv.mem);
+    const Address sp = read_sp(*thread->cpu);
+    const Address stack_end = thread->stack_top();
+
+    if (frames) {
+        for (Address addr = sp; addr + 4 <= stack_end && written < frame_cap; addr += 4) {
+            if (!Ptr<uint32_t>(addr).valid(emuenv.mem))
+                break;
+            const Address value = *Ptr<uint32_t>(addr).get(emuenv.mem);
+            if (value < 0x80000000)
+                continue;
+            if (!emuenv.kernel.find_module_by_addr(value))
+                continue;
+            frames[written].sp = addr;
+            frames[written].pc = value;
+            written++;
+        }
+    }
+
+    if (SceUInt32 *const count = pFrameCount.get(emuenv.mem))
+        *count = written;
+
+    return 0;
 }
 
 EXPORT(int, sceKernelCallModuleExit) {
@@ -1202,6 +1243,8 @@ EXPORT(int, sceKernelCreateLwMutex, Ptr<SceKernelLwMutexWork> workarea, const ch
 
 EXPORT(int, sceKernelCreateMsgPipe, const char *name, uint32_t type, uint32_t attr, SceSize bufSize, const SceKernelCreateMsgPipeOpt *opt) {
     TRACY_FUNC(sceKernelCreateMsgPipe, name, type, attr, bufSize, opt);
+    if (type != SCE_KERNEL_MSG_PIPE_TYPE_USER_MAIN && type != SCE_KERNEL_MSG_PIPE_TYPE_USER_CDRAM)
+        return kernel_refuse(export_name, "message pipe type", SCE_KERNEL_ERROR_ILLEGAL_TYPE);
     return msgpipe_create(emuenv.kernel, export_name, name, thread_id, attr, bufSize);
 }
 
@@ -1542,8 +1585,9 @@ EXPORT(int, sceKernelLockLwMutex_0, Ptr<SceKernelLwMutexWork> workarea, int lock
 
 EXPORT(int, sceKernelLockLwMutexCB, Ptr<SceKernelLwMutexWork> workarea, int lock_count, unsigned int *ptimeout) {
     TRACY_FUNC(sceKernelLockLwMutexCB, workarea, lock_count, ptimeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return CALL_EXPORT(_sceKernelLockLwMutex, workarea, lock_count, ptimeout);
+    return wait_with_callbacks(emuenv.kernel, thread_id, [&] {
+        return CALL_EXPORT(_sceKernelLockLwMutex, workarea, lock_count, ptimeout);
+    });
 }
 
 EXPORT(int, sceKernelLockMutex, SceUID mutexid, int lock_count, unsigned int *timeout) {
@@ -1752,12 +1796,10 @@ EXPORT(int, sceKernelTryLockLwMutex_16XX, Ptr<SceKernelLwMutexWork> workarea, in
 EXPORT(int, sceKernelTryReceiveMsgPipe, SceUID msgpipe_id, char *recv_buf, SceSize msg_size, SceUInt32 wait_mode, SceSize *result) {
     TRACY_FUNC(sceKernelTryReceiveMsgPipe, msgpipe_id, recv_buf, msg_size, wait_mode, result);
     const auto ret = msgpipe_recv(emuenv.kernel, export_name, thread_id, msgpipe_id, wait_mode | SCE_KERNEL_MSG_PIPE_MODE_DONT_WAIT, recv_buf, msg_size, 0);
-    if (ret == 0) {
-        return SCE_KERNEL_ERROR_MPP_EMPTY;
-    }
-    if (result) {
-        *result = ret;
-    }
+    if (result)
+        *result = static_cast<int>(ret) < 0 ? 0 : ret;
+    if (static_cast<int>(ret) < 0)
+        return ret;
     return SCE_KERNEL_OK;
 }
 
@@ -1768,18 +1810,14 @@ EXPORT(int, sceKernelTryReceiveMsgPipeVector) {
 
 EXPORT(int, sceKernelTrySendMsgPipe, SceUID msgPipeId, const void *pSendBuf, SceSize sendSize, SceUInt32 waitMode, SceSize *pResult) {
     TRACY_FUNC(sceKernelTrySendMsgPipe, msgPipeId, pSendBuf, sendSize, waitMode, pResult);
-    STUBBED("");
     waitMode |= SCE_KERNEL_MSG_PIPE_MODE_DONT_WAIT;
     SceUInt32 pTimeout = 0;
     const auto ret = msgpipe_send(emuenv.kernel, export_name, thread_id, msgPipeId, waitMode, pSendBuf, sendSize, &pTimeout);
-    if (static_cast<int>(ret) < 0) {
+    if (pResult)
+        *pResult = static_cast<int>(ret) < 0 ? 0 : ret;
+    if (static_cast<int>(ret) < 0)
         return ret;
-    }
-    if (pResult) {
-        *pResult = ret;
-    }
     return SCE_KERNEL_OK;
-    // return UNIMPLEMENTED();
 }
 
 EXPORT(int, sceKernelTrySendMsgPipeVector) {
@@ -1795,7 +1833,7 @@ EXPORT(int, sceKernelUnloadModule, SceUID uid, SceUInt32 flags, const void *pOpt
 EXPORT(int, sceKernelUnlockLwMutex, Ptr<SceKernelLwMutexWork> workarea, int unlock_count) {
     TRACY_FUNC(sceKernelUnlockLwMutex, workarea, unlock_count);
     const auto lwmutexid = workarea.get(emuenv.mem)->uid;
-    return mutex_unlock(emuenv.kernel, export_name, thread_id, lwmutexid, unlock_count, SyncWeight::Light);
+    return mutex_unlock(emuenv.kernel, emuenv.mem, export_name, thread_id, lwmutexid, unlock_count, SyncWeight::Light);
 }
 
 EXPORT(int, sceKernelUnlockLwMutex_0, Ptr<SceKernelLwMutexWork> workarea, int unlock_count) {
@@ -1806,7 +1844,7 @@ EXPORT(int, sceKernelUnlockLwMutex_0, Ptr<SceKernelLwMutexWork> workarea, int un
 EXPORT(int, sceKernelUnlockLwMutex2, Ptr<SceKernelLwMutexWork> workarea, int unlock_count) {
     TRACY_FUNC(sceKernelUnlockLwMutex2, workarea, unlock_count);
     const auto lwmutexid = workarea.get(emuenv.mem)->uid;
-    return mutex_unlock(emuenv.kernel, export_name, thread_id, lwmutexid, unlock_count, SyncWeight::Light);
+    return mutex_unlock(emuenv.kernel, emuenv.mem, export_name, thread_id, lwmutexid, unlock_count, SyncWeight::Light);
 }
 
 EXPORT(SceInt32, sceKernelWaitCond, SceUID condId, SceUInt32 *pTimeout) {
@@ -1860,14 +1898,14 @@ EXPORT(SceInt32, sceKernelWaitLwCondCB, Ptr<SceKernelLwCondWork> pWork, SceUInt3
     return CALL_EXPORT(_sceKernelWaitLwCondCB, pWork, pTimeout);
 }
 
-EXPORT(int, sceKernelWaitMultipleEvents) {
-    TRACY_FUNC(sceKernelWaitMultipleEvents);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelWaitMultipleEvents, SceKernelWaitEvent *pWaitEventList, SceUInt32 numEvents, SceUInt32 waitMode, SceKernelResultEvent *pResultEventList, SceUInt32 *pTimeout) {
+    TRACY_FUNC(sceKernelWaitMultipleEvents, pWaitEventList, numEvents, waitMode, pResultEventList, pTimeout);
+    return simple_event_wait_multiple(emuenv.kernel, export_name, thread_id, pWaitEventList, numEvents, waitMode, pResultEventList, pTimeout, false);
 }
 
-EXPORT(int, sceKernelWaitMultipleEventsCB) {
-    TRACY_FUNC(sceKernelWaitMultipleEventsCB);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelWaitMultipleEventsCB, SceKernelWaitEvent *pWaitEventList, SceUInt32 numEvents, SceUInt32 waitMode, SceKernelResultEvent *pResultEventList, SceUInt32 *pTimeout) {
+    TRACY_FUNC(sceKernelWaitMultipleEventsCB, pWaitEventList, numEvents, waitMode, pResultEventList, pTimeout);
+    return simple_event_wait_multiple(emuenv.kernel, export_name, thread_id, pWaitEventList, numEvents, waitMode, pResultEventList, pTimeout, true);
 }
 
 EXPORT(SceInt32, sceKernelWaitSema, SceUID semaId, SceInt32 needCount, SceUInt32 *pTimeout) {

@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include "SceThreadmgr.h"
+#include <modules/guest_code_fixes.h>
 #include <modules/module_parent.h>
 
 #include <kernel/callback.h>
@@ -26,6 +27,7 @@
 
 #include <util/lock_and_find.h>
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -36,6 +38,12 @@ inline static uint64_t get_current_time() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::high_resolution_clock::now().time_since_epoch())
         .count();
+}
+
+template <typename T>
+static void write_info(T *info, T full) {
+    full.size = info->size;
+    memcpy(info, &full, info->size);
 }
 
 EXPORT(int, __sceKernelCreateLwMutex, Ptr<SceKernelLwMutexWork> workarea, const char *name, unsigned int attr, Ptr<SceKernelCreateLwMutex_opt> opt) {
@@ -183,18 +191,19 @@ EXPORT(SceInt32, _sceKernelGetCallbackInfo, SceUID callbackId, SceKernelCallback
     if (!pInfo)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR); // TODO check result
 
-    if (pInfo->size != sizeof(*pInfo))
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT_SIZE);
+    if (pInfo->size > sizeof(*pInfo))
+        return kernel_refuse(export_name, "info size past the struct", SCE_KERNEL_ERROR_NO_MEMORY);
 
-    pInfo->callbackId = callbackId;
-    strncpy(pInfo->name, cb->get_name().c_str(), KERNELOBJECT_MAX_NAME_LENGTH);
-    pInfo->name[KERNELOBJECT_MAX_NAME_LENGTH] = '\0';
-    pInfo->attr = 0;
-    pInfo->threadId = cb->get_owner_thread_id();
-    pInfo->callbackFunc = cb->get_callback_function();
-    pInfo->notifyId = cb->get_notifier_id();
-    pInfo->notifyArg = cb->get_notify_arg();
-    pInfo->pCommon = cb->get_user_common_ptr();
+    SceKernelCallbackInfo info{};
+    info.callbackId = callbackId;
+    strncpy(info.name, cb->get_name().c_str(), KERNELOBJECT_MAX_NAME_LENGTH);
+    info.attr = 0;
+    info.threadId = cb->get_owner_thread_id();
+    info.callbackFunc = cb->get_callback_function();
+    info.notifyId = cb->get_notifier_id();
+    info.notifyArg = cb->get_notify_arg();
+    info.pCommon = cb->get_user_common_ptr();
+    write_info(pInfo, info);
 
     return SCE_KERNEL_OK;
 }
@@ -209,14 +218,16 @@ EXPORT(SceInt32, _sceKernelGetCondInfo, SceUID condId, Ptr<SceKernelCondInfo> pI
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 
-    if (info->size != sizeof(*info))
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT_SIZE);
+    if (info->size > sizeof(*info))
+        return kernel_refuse(export_name, "info size past the struct", SCE_KERNEL_ERROR_NO_MEMORY);
 
-    info->condId = condId;
-    strncpy(info->name, condvar->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
-    info->attr = condvar->attr;
-    info->mutexId = condvar->associated_mutex->uid;
-    info->numWaitThreads = condvar->waiting_threads->size();
+    SceKernelCondInfo full{};
+    full.condId = condId;
+    strncpy(full.name, condvar->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
+    full.attr = condvar->attr;
+    full.mutexId = condvar->associated_mutex->uid;
+    full.numWaitThreads = condvar->waiting_threads->size();
+    write_info(info, full);
 
     return SCE_KERNEL_OK;
 }
@@ -231,15 +242,17 @@ EXPORT(SceInt32, _sceKernelGetEventFlagInfo, SceUID evfId, Ptr<SceKernelEventFla
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 
-    if (info->size != sizeof(*info))
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT_SIZE);
+    if (info->size > sizeof(*info))
+        return kernel_refuse(export_name, "info size past the struct", SCE_KERNEL_ERROR_NO_MEMORY);
 
-    info->evfId = evfId;
-    strncpy(info->name, eventflag->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
-    info->attr = eventflag->attr;
-    info->initPattern = eventflag->flags; // Todo, give only current pattern
-    info->currentPattern = eventflag->flags;
-    info->numWaitThreads = eventflag->waiting_threads->size();
+    SceKernelEventFlagInfo full{};
+    full.evfId = evfId;
+    strncpy(full.name, eventflag->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
+    full.attr = eventflag->attr;
+    full.initPattern = eventflag->flags; // Todo, give only current pattern
+    full.currentPattern = eventflag->flags;
+    full.numWaitThreads = eventflag->waiting_threads->size();
+    write_info(info, full);
 
     return SCE_KERNEL_OK;
 }
@@ -273,36 +286,27 @@ EXPORT(int, _sceKernelGetLwCondInfoById) {
 
 EXPORT(int, _sceKernelGetLwMutexInfoById, SceUID lightweight_mutex_id, Ptr<SceKernelLwMutexInfo> info, SceSize size) {
     TRACY_FUNC(_sceKernelGetLwMutexInfoById, lightweight_mutex_id, info, size);
-    SceKernelLwMutexInfo *info_data = info.get(emuenv.mem);
-    SceSize info_size = info_data->size;
-    SceKernelLwMutexInfo info_data_local;
-    if (info_size < sizeof(SceKernelLwMutexInfo)) {
-        info_data = &info_data_local;
-        info_data_local.size = info_size;
-    }
     MutexPtr mutex = mutex_get(emuenv.kernel, export_name, thread_id, lightweight_mutex_id, SyncWeight::Light);
-    if (mutex) {
-        info_data->uid = lightweight_mutex_id;
-        strncpy(info_data->name, mutex->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
-        info_data->attr = mutex->attr;
-        info_data->pWork = mutex->workarea;
-        info_data->initCount = mutex->init_count;
-        info_data->currentCount = mutex->lock_count;
-        if (mutex->owner == 0) {
-            info_data->currentOwnerId = 0;
-        } else {
-            info_data->currentOwnerId = mutex->owner->id;
-        }
-        info_data->numWaitThreads = static_cast<SceUInt32>(mutex->waiting_threads->size());
-        if (info_size < sizeof(SceKernelLwMutexInfo)) {
-            memcpy(info.get(emuenv.mem), &info_data_local, info_size);
-        } else {
-            info_data->size = sizeof(SceKernelLwMutexInfo);
-        }
-        return SCE_KERNEL_OK;
-    } else {
+    if (!mutex)
         return SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID;
-    }
+
+    SceKernelLwMutexInfo *info_data = info.get(emuenv.mem);
+    if (!info_data)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    if (info_data->size > sizeof(*info_data))
+        return kernel_refuse(export_name, "info size past the struct", SCE_KERNEL_ERROR_NO_MEMORY);
+
+    SceKernelLwMutexInfo full{};
+    full.uid = lightweight_mutex_id;
+    strncpy(full.name, mutex->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
+    full.attr = mutex->attr;
+    full.pWork = mutex->workarea;
+    full.initCount = mutex->init_count;
+    full.currentCount = mutex->lock_count;
+    full.currentOwnerId = mutex->owner ? mutex->owner->id : 0;
+    full.numWaitThreads = static_cast<SceUInt32>(mutex->waiting_threads->size());
+    write_info(info_data, full);
+    return SCE_KERNEL_OK;
 }
 
 EXPORT(int, _sceKernelGetMsgPipeInfo) {
@@ -314,86 +318,48 @@ EXPORT(int, _sceKernelGetMutexInfo, SceUID mutexId, SceKernelMutexInfo *pInfo) {
     TRACY_FUNC(_sceKernelGetMutexInfo, mutexId, pInfo);
     if (!pInfo)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-    SceKernelMutexInfo *info_data = pInfo;
-    SceSize info_size = info_data->size;
-    SceKernelMutexInfo info_data_local;
-    if (info_size < sizeof(*pInfo)) {
-        info_data = &info_data_local;
-        info_data_local.size = info_size;
-    }
+    if (pInfo->size > sizeof(*pInfo))
+        return kernel_refuse(export_name, "info size past the struct", SCE_KERNEL_ERROR_NO_MEMORY);
     const MutexPtr mutex = lock_and_find(mutexId, emuenv.kernel.mutexes, emuenv.kernel.mutex);
     if (!mutex)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
-    info_data->mutexId = mutexId;
-    strncpy(pInfo->name, mutex->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
-    info_data->attr = mutex->attr;
-    info_data->initCount = mutex->init_count;
-    info_data->currentCount = mutex->lock_count;
-    if (mutex->owner) {
-        info_data->currentOwnerId = mutex->owner->id;
-    } else {
-        info_data->currentOwnerId = 0;
-    }
-    info_data->numWaitThreads = mutex->waiting_threads->size();
-    if (info_size < sizeof(*pInfo)) {
-        memcpy(pInfo, &info_data_local, info_size);
-    } else {
-        info_data->size = sizeof(*pInfo);
-    }
+
+    SceKernelMutexInfo info{};
+    info.mutexId = mutexId;
+    strncpy(info.name, mutex->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
+    info.attr = mutex->attr;
+    info.initCount = mutex->init_count;
+    info.currentCount = mutex->lock_count;
+    info.currentOwnerId = mutex->owner ? mutex->owner->id : 0;
+    info.numWaitThreads = mutex->waiting_threads->size();
+    write_info(pInfo, info);
     return SCE_KERNEL_OK;
 }
 
 EXPORT(int, _sceKernelGetRWLockInfo, SceUID rwlockId, SceKernelRWLockInfo *info) {
     TRACY_FUNC(_sceKernelGetRWLockInfo, rwlockId, info);
     if (!info)
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-    if (info->size < sizeof(SceKernelRWLockInfo))
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    if (info->size > sizeof(*info))
+        return kernel_refuse(export_name, "info size past the struct", SCE_KERNEL_ERROR_NO_MEMORY);
     const RWLockPtr rwlock = lock_and_find(rwlockId, emuenv.kernel.rwlocks, emuenv.kernel.mutex);
     if (!rwlock)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
-    const std::lock_guard<std::mutex> rwlock_lock(rwlock->mutex);
-    info->rwLockId = rwlock->uid;
-    strncpy(info->name, rwlock->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
-    info->attr = rwlock->attr;
-    if (rwlock->state == RWLockState::Unlocked) {
-        info->lockCount = 0;
-        info->writeOwnerId = 0;
-        info->numReadWaitThreads = 0;
-        info->numWriteWaitThreads = 0;
-    } else if (rwlock->state == RWLockState::ReadLocked) {
-        int lock_count = 0;
-        for (auto &t : rwlock->owners) {
-            lock_count += t.second;
-        }
-        info->lockCount = lock_count;
-        info->writeOwnerId = 0;
-        info->numReadWaitThreads = 0;
-        info->numWriteWaitThreads = 0;
-        if (rwlock->waiting_threads->size() > 0) {
-            STUBBED("info for rw lock with waiting threads is not implemented");
-        }
-    } else {
-        if (rwlock->owners.size() == 1) {
-            int lock_count = 0;
-            SceUID owner_id = 0;
-            for (auto &t : rwlock->owners) {
-                lock_count += t.second;
-                owner_id = t.first->id;
-            }
-            info->lockCount = lock_count;
-            info->writeOwnerId = owner_id;
-        } else {
-            STUBBED("info for locked rw lock is not implemented");
-        }
-        if (rwlock->waiting_threads->size() == 0) {
-            info->numReadWaitThreads = 0;
-            info->numWriteWaitThreads = 0;
-        } else {
-            STUBBED("info for rw lock with waiting threads is not implemented");
-        }
+
+    SceKernelRWLockInfo full{};
+    full.rwLockId = rwlockId;
+    strncpy(full.name, rwlock->name, KERNELOBJECT_MAX_NAME_LENGTH);
+    full.attr = rwlock->attr;
+    {
+        const std::lock_guard<std::mutex> rwlock_lock(rwlock->mutex);
+        full.lockCount = rwlock->lock_count;
+        full.writeOwnerId = rwlock->writer ? rwlock->writer->id : 0;
+        for (auto it = rwlock->waiting_threads->begin(); it != rwlock->waiting_threads->end(); ++it)
+            ++((*it).is_write ? full.numWriteWaitThreads : full.numReadWaitThreads);
     }
-    return UNIMPLEMENTED();
+    write_info(info, full);
+
+    return SCE_KERNEL_OK;
 }
 
 EXPORT(SceInt32, _sceKernelGetSemaInfo, SceUID semaId, Ptr<SceKernelSemaInfo> pInfo) {
@@ -406,16 +372,18 @@ EXPORT(SceInt32, _sceKernelGetSemaInfo, SceUID semaId, Ptr<SceKernelSemaInfo> pI
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 
-    if (info->size != sizeof(*info))
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT_SIZE);
+    if (info->size > sizeof(*info))
+        return kernel_refuse(export_name, "info size past the struct", SCE_KERNEL_ERROR_NO_MEMORY);
 
-    info->attr = semaphore->attr;
-    info->currentCount = semaphore->val;
-    info->initCount = semaphore->init_val;
-    info->maxCount = semaphore->max;
-    strncpy(info->name, semaphore->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
-    info->semaId = semaId;
-    info->numWaitThreads = semaphore->waiting_threads->size();
+    SceKernelSemaInfo full{};
+    full.attr = semaphore->attr;
+    full.currentCount = semaphore->val;
+    full.initCount = semaphore->init_val;
+    full.maxCount = semaphore->max;
+    strncpy(full.name, semaphore->name, KERNELOBJECT_MAX_NAME_LENGTH + 1);
+    full.semaId = semaId;
+    full.numWaitThreads = semaphore->waiting_threads->size();
+    write_info(info, full);
 
     return SCE_KERNEL_OK;
 }
@@ -446,9 +414,9 @@ EXPORT(int, _sceKernelGetThreadContextForVM, SceUID threadId, Ptr<SceKernelThrea
 
         infoCpu->cpsr = context.cpsr;
         memcpy(infoCpu->reg, context.cpu_registers.data(), 16 * 4);
-        infoCpu->sb = 100000; // Todo
-        infoCpu->st = 100000; // Todo
-        infoCpu->teehbr = 100000; // Todo
+        infoCpu->st = context.cpu_registers[13];
+        infoCpu->sb = thread->stack.get() + thread->stack_size;
+        infoCpu->teehbr = 0; // ThumbEE handler base: unused by the GC.
         infoCpu->tpidrurw = read_tpidruro(*thread->cpu);
     }
 
@@ -513,16 +481,45 @@ EXPORT(SceInt32, _sceKernelGetThreadInfo, SceUID threadId, Ptr<SceKernelThreadIn
 
     // TODO: SCE_KERNEL_ERROR_ILLEGAL_CONTEXT check
 
+    ThreadStatus status;
+    uint32_t returned_value;
+    {
+        const std::lock_guard<std::mutex> lock(thread->mutex);
+        status = thread->status;
+        returned_value = thread->returned_value;
+    }
+
+    memset(info, 0, sizeof(*info));
+    info->size = sizeof(*info);
+    info->processId = 1;
     strncpy(info->name, thread->name.c_str(), KERNELOBJECT_MAX_NAME_LENGTH);
+    info->name[KERNELOBJECT_MAX_NAME_LENGTH] = '\0';
     info->stack = Ptr<void>(thread->stack.get());
     info->stackSize = thread->stack_size;
     info->initPriority = thread->priority; // Todo Give only current priority
     info->currentPriority = thread->priority;
     info->initCpuAffinityMask = thread->affinity_mask; // Todo Give init affinity
     info->currentCpuAffinityMask = thread->affinity_mask;
+    const uint32_t user_cpus = (static_cast<uint32_t>(thread->affinity_mask) >> 16) & 0x7;
+    info->currentCpuId = (user_cpus & 1) ? 0 : (user_cpus & 2) ? 1
+        : (user_cpus & 4)                                      ? 2
+                                                               : 0;
+    info->lastExecutedCpuId = info->currentCpuId;
     info->entry = SceKernelThreadEntry(thread->entry_point);
-    if (thread->status == ThreadStatus::dormant) {
-        info->exitStatus = thread->returned_value;
+    switch (status) {
+    case ThreadStatus::run:
+        info->status = SCE_KERNEL_THREAD_STATUS_RUNNING;
+        break;
+    case ThreadStatus::wait:
+        info->status = SCE_KERNEL_THREAD_STATUS_WAITING;
+        break;
+    case ThreadStatus::suspend:
+        info->status = SCE_KERNEL_THREAD_STATUS_SUSPENDED;
+        break;
+    case ThreadStatus::dormant:
+        info->status = SCE_KERNEL_THREAD_STATUS_DORMANT;
+        info->exitStatus = returned_value;
+        break;
     }
     return SCE_KERNEL_OK;
 }
@@ -568,8 +565,9 @@ EXPORT(int, _sceKernelLockMutex, SceUID mutexid, int lock_count, unsigned int *t
 
 EXPORT(SceInt32, _sceKernelLockMutexCB, SceUID mutexId, SceInt32 lockCount, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelLockMutexCB, mutexId, lockCount, pTimeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return mutex_lock(emuenv.kernel, emuenv.mem, export_name, thread_id, mutexId, lockCount, pTimeout, SyncWeight::Heavy);
+    return wait_with_callbacks(emuenv.kernel, thread_id, [&] {
+        return mutex_lock(emuenv.kernel, emuenv.mem, export_name, thread_id, mutexId, lockCount, pTimeout, SyncWeight::Heavy);
+    });
 }
 
 EXPORT(SceInt32, _sceKernelLockReadRWLock, SceUID lock_id, SceUInt32 *timeout) {
@@ -579,8 +577,9 @@ EXPORT(SceInt32, _sceKernelLockReadRWLock, SceUID lock_id, SceUInt32 *timeout) {
 
 EXPORT(SceInt32, _sceKernelLockReadRWLockCB, SceUID lock_id, SceUInt32 *timeout) {
     TRACY_FUNC(_sceKernelLockReadRWLockCB, lock_id, timeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return rwlock_lock(emuenv.kernel, emuenv.mem, export_name, thread_id, lock_id, timeout, false);
+    return wait_with_callbacks(emuenv.kernel, thread_id, [&] {
+        return rwlock_lock(emuenv.kernel, emuenv.mem, export_name, thread_id, lock_id, timeout, false);
+    });
 }
 
 EXPORT(SceInt32, _sceKernelLockWriteRWLock, SceUID lock_id, SceUInt32 *timeout) {
@@ -590,8 +589,9 @@ EXPORT(SceInt32, _sceKernelLockWriteRWLock, SceUID lock_id, SceUInt32 *timeout) 
 
 EXPORT(SceInt32, _sceKernelLockWriteRWLockCB, SceUID lock_id, SceUInt32 *timeout) {
     TRACY_FUNC(_sceKernelLockWriteRWLockCB, lock_id, timeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return rwlock_lock(emuenv.kernel, emuenv.mem, export_name, thread_id, lock_id, timeout, true);
+    return wait_with_callbacks(emuenv.kernel, thread_id, [&] {
+        return rwlock_lock(emuenv.kernel, emuenv.mem, export_name, thread_id, lock_id, timeout, true);
+    });
 }
 
 EXPORT(int, _sceKernelPMonThreadGetCounter) {
@@ -733,6 +733,7 @@ EXPORT(int, _sceKernelStartThread, SceUID thid, SceSize arglen, Ptr<void> argp) 
     if (res < 0) {
         return RET_ERROR(res);
     }
+    start_preempt_wait(emuenv.kernel, thread_id, thread);
     return res;
 }
 
@@ -758,8 +759,9 @@ EXPORT(SceInt32, _sceKernelWaitCond, SceUID condId, SceUInt32 *pTimeout) {
 
 EXPORT(SceInt32, _sceKernelWaitCondCB, SceUID condId, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelWaitCondCB, condId, pTimeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return condvar_wait(emuenv.kernel, emuenv.mem, export_name, thread_id, condId, pTimeout, SyncWeight::Heavy);
+    return wait_with_callbacks(emuenv.kernel, thread_id, [&] {
+        return condvar_wait(emuenv.kernel, emuenv.mem, export_name, thread_id, condId, pTimeout, SyncWeight::Heavy);
+    });
 }
 
 EXPORT(SceInt32, _sceKernelWaitEvent, SceUID event_id, SceUInt32 bit_pattern, SceUInt32 *result_pattern, SceUInt64 *user_data, SceUInt32 *timeout) {
@@ -769,8 +771,17 @@ EXPORT(SceInt32, _sceKernelWaitEvent, SceUID event_id, SceUInt32 bit_pattern, Sc
 
 EXPORT(SceInt32, _sceKernelWaitEventCB, SceUID event_id, SceUInt32 bit_pattern, SceUInt32 *result_pattern, SceUInt64 *user_data, SceUInt32 *timeout) {
     TRACY_FUNC(_sceKernelWaitEventCB, event_id, bit_pattern, result_pattern, user_data, timeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return simple_event_waitorpoll(emuenv.kernel, export_name, thread_id, event_id, bit_pattern, result_pattern, user_data, timeout, false);
+    static std::atomic<uint32_t> calls{ 0 };
+    const uint32_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool traced = n <= 8 || (n & (n - 1)) == 0;
+    if (traced)
+        LOG_INFO("[WAITEVCB] {}: thread {} waits for event {} pattern {} timeout {} (#{})", export_name, thread_id, log_hex(event_id), log_hex(bit_pattern), timeout ? std::to_string(*timeout) : std::string("none"), n);
+    const SceInt32 res = wait_with_callbacks(emuenv.kernel, thread_id, [&] {
+        return simple_event_waitorpoll(emuenv.kernel, export_name, thread_id, event_id, bit_pattern, result_pattern, user_data, timeout, true);
+    });
+    if (traced)
+        LOG_INFO("[WAITEVCB] {}: thread {} event {} - returned {} result {} (#{})", export_name, thread_id, log_hex(event_id), log_hex(static_cast<uint32_t>(res)), result_pattern ? log_hex(*result_pattern) : std::string("none"), n);
+    return res;
 }
 
 EXPORT(SceInt32, _sceKernelWaitEventFlag, SceUID evfId, SceUInt32 bitPattern, SceUInt32 waitMode, SceUInt32 *pResultPat, SceUInt32 *pTimeout) {
@@ -780,8 +791,9 @@ EXPORT(SceInt32, _sceKernelWaitEventFlag, SceUID evfId, SceUInt32 bitPattern, Sc
 
 EXPORT(SceInt32, _sceKernelWaitEventFlagCB, SceUID evfId, SceUInt32 bitPattern, SceUInt32 waitMode, SceUInt32 *pResultPat, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelWaitEventFlagCB, evfId, bitPattern, waitMode, pResultPat, pTimeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return eventflag_wait(emuenv.kernel, export_name, thread_id, evfId, bitPattern, waitMode, pResultPat, pTimeout);
+    return wait_with_callbacks(emuenv.kernel, thread_id, [&] {
+        return eventflag_wait(emuenv.kernel, export_name, thread_id, evfId, bitPattern, waitMode, pResultPat, pTimeout);
+    });
 }
 
 EXPORT(int, _sceKernelWaitException) {
@@ -802,9 +814,10 @@ EXPORT(int, _sceKernelWaitLwCond, Ptr<SceKernelLwCondWork> workarea, SceUInt32 *
 
 EXPORT(SceInt32, _sceKernelWaitLwCondCB, Ptr<SceKernelLwCondWork> pWork, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelWaitLwCondCB, pWork, pTimeout);
-    process_callbacks(emuenv.kernel, thread_id);
     const auto cond_id = pWork.get(emuenv.mem)->uid;
-    return condvar_wait(emuenv.kernel, emuenv.mem, export_name, thread_id, cond_id, pTimeout, SyncWeight::Light);
+    return wait_with_callbacks(emuenv.kernel, thread_id, [&] {
+        return condvar_wait(emuenv.kernel, emuenv.mem, export_name, thread_id, cond_id, pTimeout, SyncWeight::Light);
+    });
 }
 
 EXPORT(int, _sceKernelWaitMultipleEvents) {
@@ -824,17 +837,20 @@ EXPORT(SceInt32, _sceKernelWaitSema, SceUID semaId, SceInt32 needCount, SceUInt3
 
 EXPORT(SceInt32, _sceKernelWaitSemaCB, SceUID semaId, SceInt32 needCount, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelWaitSemaCB, semaId, needCount, pTimeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return semaphore_wait(emuenv.kernel, export_name, thread_id, semaId, needCount, pTimeout);
+    return wait_with_callbacks(emuenv.kernel, thread_id, [&] {
+        return semaphore_wait(emuenv.kernel, export_name, thread_id, semaId, needCount, pTimeout);
+    });
 }
 
 EXPORT(int, _sceKernelWaitSignal, uint32_t unknown, uint32_t delay, uint32_t timeout) {
     TRACY_FUNC(_sceKernelWaitSignal, unknown, delay, timeout);
     STUBBED("sceKernelWaitSignal");
     const auto thread = emuenv.kernel.get_thread(thread_id);
+    note_signal_event(SIGNAL_WAIT_ENTER, thread.get(), thread_id, thread->signal.pending() ? 1 : 0);
     thread->update_status(ThreadStatus::wait);
-    thread->signal.wait();
+    const bool was_pending = thread->signal.wait();
     thread->update_status(ThreadStatus::run);
+    note_signal_event(SIGNAL_WAIT_RETURN, thread.get(), thread_id, was_pending ? 1 : 0);
     return SCE_KERNEL_OK;
 }
 
@@ -844,23 +860,84 @@ EXPORT(int, _sceKernelWaitSignalCB, uint32_t unknown, uint32_t delay, uint32_t t
     return CALL_EXPORT(_sceKernelWaitSignal, unknown, delay, timeout);
 }
 
-static int wait_thread_end(KernelState &kernel, ThreadStatePtr &waiter, ThreadStatePtr &target, int *stat) {
-    std::unique_lock<std::mutex> waiter_lock(waiter->mutex);
-    {
-        const std::unique_lock<std::mutex> thread_lock(target->mutex);
-        if (target->status == ThreadStatus::dormant) {
-            if (stat != nullptr) {
-                *stat = target->returned_value;
-            }
-            return 0;
+static bool has_pending_callbacks(const ThreadState &thread) {
+    return std::any_of(thread.callbacks.begin(), thread.callbacks.end(), [](const CallbackPtr &cb) { return cb->is_executable(); });
+}
+
+static int wait_thread_end(KernelState &kernel, ThreadStatePtr &waiter, ThreadStatePtr &target, int *stat, SceUInt *timeout, bool callbacks, const char *export_name) {
+    constexpr auto CALLBACK_POLL = std::chrono::milliseconds(1);
+    const bool poll_callbacks = callbacks && !waiter->is_processing_callbacks;
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::microseconds(timeout ? *timeout : 0);
+    const auto is_woken = [&]() { return waiter->status == ThreadStatus::run; };
+    while (true) {
+        if (callbacks)
+            process_callbacks(kernel, waiter->id);
+        {
+            const std::lock_guard<std::mutex> target_lock(target->mutex);
+            if (target->status == ThreadStatus::dormant)
+                break;
+
+            const std::lock_guard<std::mutex> waiter_lock(waiter->mutex);
+            waiter->update_status(ThreadStatus::wait);
+            target->waiting_threads.push_back(waiter);
         }
 
-        waiter->update_status(ThreadStatus::wait);
-        target->waiting_threads.push_back(waiter);
+        std::unique_lock<std::mutex> waiter_lock(waiter->mutex);
+        bool woken = false;
+        bool timed_out = false;
+        if (!poll_callbacks) {
+            if (!timeout) {
+                waiter->status_cond.wait(waiter_lock, is_woken);
+                woken = true;
+            } else {
+                woken = waiter->wait_for_run_precise(waiter_lock, *timeout);
+                timed_out = !woken;
+            }
+        } else {
+            while (!(woken = is_woken()) && !has_pending_callbacks(*waiter)) {
+                if (timeout) {
+                    const auto left = deadline - std::chrono::steady_clock::now();
+                    if (left <= std::chrono::steady_clock::duration::zero()) {
+                        timed_out = true;
+                        break;
+                    }
+                    if (left < CALLBACK_POLL) {
+                        woken = waiter->wait_for_run_precise(waiter_lock, std::chrono::duration_cast<std::chrono::microseconds>(left).count());
+                        timed_out = !woken;
+                        break;
+                    }
+                }
+                waiter->status_cond.wait_for(waiter_lock, CALLBACK_POLL, is_woken);
+            }
+        }
+        if (woken)
+            break;
+
+        waiter_lock.unlock();
+        {
+            const std::lock_guard<std::mutex> target_lock(target->mutex);
+            const auto queued = std::find(target->waiting_threads.begin(), target->waiting_threads.end(), waiter);
+            if (queued == target->waiting_threads.end())
+                break;
+            target->waiting_threads.erase(queued);
+            const std::lock_guard<std::mutex> relock(waiter->mutex);
+            waiter->update_status(ThreadStatus::run);
+        }
+        if (timed_out) {
+            *timeout = 0;
+            return RET_ERROR(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+        }
     }
-    waiter->status_cond.wait(waiter_lock, [&]() {
-        return waiter->status == ThreadStatus::run;
-    });
+
+    if (timeout) {
+        const auto used = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+        *timeout = used >= *timeout ? 0 : *timeout - static_cast<SceUInt>(used);
+    }
+    if (stat != nullptr) {
+        const std::lock_guard<std::mutex> target_lock(target->mutex);
+        *stat = target->returned_value;
+    }
     return 0;
 }
 
@@ -871,7 +948,9 @@ EXPORT(int, _sceKernelWaitThreadEnd, SceUID thid, int *stat, SceUInt *timeout) {
     if (!target) {
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     }
-    return wait_thread_end(emuenv.kernel, waiter, target, stat);
+    if (target == waiter)
+        return kernel_refuse(export_name, "a thread waiting for its own end", SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
+    return wait_thread_end(emuenv.kernel, waiter, target, stat, timeout, false, export_name);
 }
 
 EXPORT(int, _sceKernelWaitThreadEndCB, SceUID thid, int *stat, SceUInt *timeout) {
@@ -881,8 +960,9 @@ EXPORT(int, _sceKernelWaitThreadEndCB, SceUID thid, int *stat, SceUInt *timeout)
     if (!target) {
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     }
-    process_callbacks(emuenv.kernel, thread_id);
-    return wait_thread_end(emuenv.kernel, waiter, target, stat);
+    if (target == waiter)
+        return kernel_refuse(export_name, "a thread waiting for its own end", SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
+    return wait_thread_end(emuenv.kernel, waiter, target, stat, timeout, true, export_name);
 }
 
 EXPORT(SceInt32, sceKernelCancelCallback, SceUID callbackId) {
@@ -940,6 +1020,7 @@ EXPORT(SceInt32, sceKernelChangeThreadPriority2, SceUID thid, SceInt32 priority)
 
     thread->priority = priority;
     thread->tls.get_ptr<int>().get(emuenv.mem)[TLS_CURRENT_PRIORITY] = priority;
+    thread->apply_host_priority();
 
     return old_priority;
 }
@@ -1048,10 +1129,27 @@ EXPORT(SceUID, sceKernelCreateCallback, char *name, SceUInt32 attr, Ptr<SceKerne
     return cb_uid;
 }
 
+static bool is_user_priority(int priority) {
+    return (priority >= SCE_KERNEL_HIGHEST_PRIORITY_USER && priority <= SCE_KERNEL_LOWEST_PRIORITY_USER)
+        || (priority >= SCE_KERNEL_HIGHEST_DEFAULT_PRIORITY && priority <= SCE_KERNEL_LOWEST_DEFAULT_PRIORITY);
+}
+
 EXPORT(int, sceKernelCreateThreadForUser, const char *name, SceKernelThreadEntry entry, int init_priority, SceKernelCreateThread_opt *options) {
     TRACY_FUNC(sceKernelCreateThreadForUser, name, entry, init_priority, options);
+    if (!name)
+        return kernel_refuse(export_name, "thread with no name", SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (!entry)
+        return kernel_refuse(export_name, "thread with no entry", SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    if (init_priority != SCE_KERNEL_CURRENT_THREAD_PRIORITY && !is_user_priority(init_priority))
+        return kernel_refuse(export_name, "priority outside the user range", SCE_KERNEL_ERROR_ILLEGAL_PRIORITY);
+    if (options->stack_size <= 0)
+        return kernel_refuse(export_name, "stack size of 0 or less", SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE);
     if (options->cpu_affinity_mask & ~SCE_KERNEL_CPU_MASK_USER_ALL) {
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_CPU_AFFINITY);
+    }
+    if (init_priority == SCE_KERNEL_CURRENT_THREAD_PRIORITY) {
+        const ThreadStatePtr creator = emuenv.kernel.get_thread(thread_id);
+        init_priority = creator ? creator->priority : SCE_KERNEL_DEFAULT_PRIORITY_USER;
     }
 
     const ThreadStatePtr thread = emuenv.kernel.create_thread(emuenv.mem, name, entry.cast<void>(), init_priority, options->cpu_affinity_mask, options->stack_size, options->option.get(emuenv.mem));
@@ -1060,34 +1158,74 @@ EXPORT(int, sceKernelCreateThreadForUser, const char *name, SceKernelThreadEntry
     return thread->id;
 }
 
+static constexpr bool DELAY_THREAD_HW_FLOOR = true;
+static constexpr SceUInt DELAY_THREAD_MIN_US = 370;
+
 static int delay_thread(KernelState &kernel, SceUID thread_id, SceUInt delay_us) {
     if (delay_us == 0)
         return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
+    if (DELAY_THREAD_HW_FLOOR)
+        delay_us = std::max(delay_us, DELAY_THREAD_MIN_US);
 
     const ThreadStatePtr thread = kernel.get_thread(thread_id);
     std::unique_lock<std::mutex> lock(thread->mutex);
     thread->update_status(ThreadStatus::wait);
-    thread->status_cond.wait_for(lock, std::chrono::microseconds(delay_us),
-        [&] { return thread->status == ThreadStatus::run; });
+    thread->wait_for_run_precise(lock, static_cast<int64_t>(delay_us));
     if (thread->status != ThreadStatus::run)
         thread->update_status(ThreadStatus::run);
     return SCE_KERNEL_OK;
 }
 
-static int delay_thread_cb(EmuEnvState &emuenv, SceUID thread_id, SceUInt delay_us) {
-    auto start = std::chrono::high_resolution_clock::now(); // Meseaure the time taken to process callbacks
-    process_callbacks(emuenv.kernel, thread_id);
-    auto end = std::chrono::high_resolution_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+static bool callback_pending(const std::vector<CallbackPtr> &callbacks) {
+    for (const CallbackPtr &cb : callbacks) {
+        if (cb->is_executable())
+            return true;
+    }
+    return false;
+}
 
-    if (delay_us > elapsed.count()) // If we spent less time than requested processing callbacks, sleep the remaining time
-        return delay_thread(emuenv.kernel, thread_id, delay_us - elapsed.count());
-    else // Else return directly
-        return SCE_KERNEL_OK;
+static int delay_thread_cb(EmuEnvState &emuenv, SceUID thread_id, SceUInt delay_us) {
+    constexpr int64_t CALLBACK_POLL_US = 2000;
+    if (DELAY_THREAD_HW_FLOOR && delay_us)
+        delay_us = std::max(delay_us, DELAY_THREAD_MIN_US);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us);
+    std::vector<CallbackPtr> callbacks;
+    {
+        const std::lock_guard<std::mutex> lock(emuenv.kernel.mutex);
+        callbacks = thread->callbacks;
+    }
+
+    for (;;) {
+        process_callbacks(emuenv.kernel, thread_id);
+        if (std::chrono::steady_clock::now() >= deadline)
+            return SCE_KERNEL_OK;
+
+        std::unique_lock<std::mutex> lock(thread->mutex);
+        thread->update_status(ThreadStatus::wait);
+        bool pending = false;
+        for (;;) {
+            const int64_t left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (left <= 0)
+                break;
+            const int64_t slice = (callbacks.empty() || left < CALLBACK_POLL_US) ? left : CALLBACK_POLL_US;
+            if (thread->wait_for_run_precise(lock, slice))
+                break;
+            if (callback_pending(callbacks)) {
+                pending = true;
+                break;
+            }
+        }
+        if (thread->status != ThreadStatus::run)
+            thread->update_status(ThreadStatus::run);
+        if (!pending)
+            return SCE_KERNEL_OK;
+    }
 }
 
 EXPORT(int, sceKernelDelayThread, SceUInt delay) {
     TRACY_FUNC(sceKernelDelayThread, delay);
+    note_guest_delay(emuenv, thread_id);
     return delay_thread(emuenv.kernel, thread_id, delay);
 }
 
@@ -1163,7 +1301,9 @@ EXPORT(int, sceKernelDeleteSimpleEvent, SceUID event_id) {
 EXPORT(int, sceKernelDeleteThread, SceUID thid) {
     TRACY_FUNC(sceKernelDeleteThread, thid);
     const ThreadStatePtr thread = emuenv.kernel.get_thread(thid);
-    if (!thread || thread->status != ThreadStatus::dormant) {
+    if (!thread)
+        return kernel_refuse(export_name, "delete of an unknown thread", SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (thread->status != ThreadStatus::dormant) {
         return SCE_KERNEL_ERROR_NOT_DORMANT;
     }
     thread->exit_delete(false);
@@ -1227,17 +1367,45 @@ EXPORT(Ptr<void>, sceKernelGetThreadTLSAddr, SceUID thid, int key) {
     return emuenv.kernel.get_thread_tls_addr(emuenv.mem, thid, key);
 }
 
-EXPORT(int, sceKernelGetThreadmgrUIDClass) {
-    TRACY_FUNC(sceKernelGetThreadmgrUIDClass);
-    return UNIMPLEMENTED();
+EXPORT(int, sceKernelGetThreadmgrUIDClass, SceUID uid) {
+    TRACY_FUNC(sceKernelGetThreadmgrUIDClass, uid);
+    KernelState &kernel = emuenv.kernel;
+    const std::lock_guard<std::mutex> lock(kernel.mutex);
+    if (kernel.threads.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_THREAD;
+    if (kernel.semaphores.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_SEMA;
+    if (kernel.eventflags.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_EVENT_FLAG;
+    if (kernel.mutexes.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_MUTEX;
+    if (kernel.condvars.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_COND;
+    if (kernel.timers.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_TIMER;
+    if (kernel.msgpipes.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_MSG_PIPE;
+    if (kernel.callbacks.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_CALLBACK;
+    if (kernel.lwmutexes.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_LW_MUTEX;
+    if (kernel.lwcondvars.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_LW_COND;
+    if (kernel.rwlocks.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_RW_LOCK;
+    if (kernel.simple_events.contains(uid))
+        return SCE_KERNEL_THREADMGR_UID_CLASS_SIMPLE_EVENT;
+    return RET_ERROR(SCE_KERNEL_ERROR_INVALID_UID);
 }
 
 EXPORT(uint64_t, sceKernelGetTimerBaseWide, SceUID timer_handle) {
     TRACY_FUNC(sceKernelGetTimerBaseWide, timer_handle);
     const TimerPtr timer_info = lock_and_find(timer_handle, emuenv.kernel.timers, emuenv.kernel.mutex);
 
-    if (!timer_info)
-        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+    if (!timer_info) {
+        kernel_refuse(export_name, "unknown timer", SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+        return std::numeric_limits<uint64_t>::max();
+    }
 
     return timer_info->time;
 }
@@ -1246,8 +1414,10 @@ EXPORT(uint64_t, sceKernelGetTimerTimeWide, SceUID timer_handle) {
     TRACY_FUNC(sceKernelGetTimerTimeWide, timer_handle);
     const TimerPtr timer_info = lock_and_find(timer_handle, emuenv.kernel.timers, emuenv.kernel.mutex);
 
-    if (!timer_info)
-        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+    if (!timer_info) {
+        kernel_refuse(export_name, "unknown timer", SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+        return std::numeric_limits<uint64_t>::max();
+    }
 
     return get_current_time() - timer_info->time;
 }
@@ -1298,9 +1468,9 @@ EXPORT(SceUID, sceKernelOpenSema, const char *pName) {
     return semaphore_find(emuenv.kernel, export_name, pName);
 }
 
-EXPORT(int, sceKernelOpenSimpleEvent) {
-    TRACY_FUNC(sceKernelOpenSimpleEvent);
-    return UNIMPLEMENTED();
+EXPORT(SceUID, sceKernelOpenSimpleEvent, const char *pName) {
+    TRACY_FUNC(sceKernelOpenSimpleEvent, pName);
+    return simple_event_find(emuenv.kernel, export_name, pName);
 }
 
 EXPORT(SceUID, sceKernelOpenTimer, const char *pName) {
@@ -1310,11 +1480,12 @@ EXPORT(SceUID, sceKernelOpenTimer, const char *pName) {
 
 EXPORT(int, sceKernelPollSema, SceUID semaid, int32_t needCount) {
     TRACY_FUNC(sceKernelPollSema, semaid, needCount);
-    assert(needCount >= 0);
     const SemaphorePtr semaphore = lock_and_find(semaid, emuenv.kernel.semaphores, emuenv.kernel.mutex);
     if (!semaphore) {
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
     }
+    if (needCount <= 0 || needCount > semaphore->max)
+        return kernel_refuse(export_name, "poll count", SCE_KERNEL_ERROR_ILLEGAL_COUNT);
     std::unique_lock<std::mutex> semaphore_lock(semaphore->mutex);
     if (semaphore->val < needCount) {
         return SCE_KERNEL_ERROR_SEMA_ZERO;
@@ -1335,13 +1506,12 @@ EXPORT(int, sceKernelRegisterCallbackToEvent) {
 
 EXPORT(int, sceKernelResumeThreadForVM, SceUID threadId) {
     TRACY_FUNC(sceKernelResumeThreadForVM, threadId);
-    STUBBED("STUB");
 
     const ThreadStatePtr thread = emuenv.kernel.get_thread(threadId);
     if (!thread)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
 
-    thread->resume();
+    thread->resume_if_suspended();
 
     return 0;
 }
@@ -1350,7 +1520,14 @@ EXPORT(int, sceKernelSendSignal, SceUID target_thread_id) {
     TRACY_FUNC(sceKernelSendSignal, target_thread_id);
     STUBBED("sceKernelSendSignal");
     const auto thread = emuenv.kernel.get_thread(target_thread_id);
-    if (!thread->signal.send()) {
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!thread) {
+        note_signal_event(SIGNAL_SEND, caller.get(), target_thread_id, -1);
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    }
+    const bool sent = thread->signal.send();
+    note_signal_event(SIGNAL_SEND, caller.get(), target_thread_id, sent ? 0 : 1);
+    if (!sent) {
         return SCE_KERNEL_ERROR_ALREADY_SENT;
     }
     return SCE_KERNEL_OK;
@@ -1413,13 +1590,17 @@ EXPORT(int, sceKernelStopTimer, SceUID timer_handle) {
 
 EXPORT(int, sceKernelSuspendThreadForVM, SceUID threadId) {
     TRACY_FUNC(sceKernelSuspendThreadForVM, threadId);
-    STUBBED("STUB");
 
     const ThreadStatePtr thread = emuenv.kernel.get_thread(threadId);
     if (!thread)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
 
-    thread->suspend();
+    if (threadId == thread_id) {
+        thread->suspend();
+        return 0;
+    }
+
+    thread->suspend_and_wait();
 
     return 0;
 }
@@ -1429,19 +1610,19 @@ EXPORT(int, sceKernelTryLockMutex, SceUID mutexid, int lock_count) {
     return mutex_try_lock(emuenv.kernel, emuenv.mem, export_name, thread_id, mutexid, lock_count, SyncWeight::Heavy);
 }
 
-EXPORT(int, sceKernelTryLockReadRWLock) {
-    TRACY_FUNC(sceKernelTryLockReadRWLock);
-    return UNIMPLEMENTED();
+EXPORT(int, sceKernelTryLockReadRWLock, SceUID lock_id) {
+    TRACY_FUNC(sceKernelTryLockReadRWLock, lock_id);
+    return rwlock_try_lock(emuenv.kernel, export_name, thread_id, lock_id, false);
 }
 
-EXPORT(int, sceKernelTryLockWriteRWLock) {
-    TRACY_FUNC(sceKernelTryLockWriteRWLock);
-    return UNIMPLEMENTED();
+EXPORT(int, sceKernelTryLockWriteRWLock, SceUID lock_id) {
+    TRACY_FUNC(sceKernelTryLockWriteRWLock, lock_id);
+    return rwlock_try_lock(emuenv.kernel, export_name, thread_id, lock_id, true);
 }
 
 EXPORT(int, sceKernelUnlockMutex, SceUID mutexid, int unlock_count) {
     TRACY_FUNC(sceKernelUnlockMutex, mutexid, unlock_count);
-    return mutex_unlock(emuenv.kernel, export_name, thread_id, mutexid, unlock_count, SyncWeight::Heavy);
+    return mutex_unlock(emuenv.kernel, emuenv.mem, export_name, thread_id, mutexid, unlock_count, SyncWeight::Heavy);
 }
 
 EXPORT(int, sceKernelUnlockReadRWLock, SceUID lock_id) {

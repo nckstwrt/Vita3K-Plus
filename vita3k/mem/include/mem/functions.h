@@ -21,6 +21,7 @@
 #include <mem/util.h>
 
 #include <functional>
+#include <string>
 
 struct MemState;
 
@@ -58,10 +59,25 @@ void open_access_parent_protect_segment(MemState &state, Address addr);
 void close_access_parent_protect_segment(MemState &state, Address addr);
 void add_external_mapping(MemState &mem, Address addr, uint32_t size, uint8_t *addr_ptr);
 void remove_external_mapping(MemState &mem, uint8_t *addr_ptr, uint32_t size);
+void pin_to_arena(MemState &mem, Address addr, uint32_t size);
+void unpin_from_arena(MemState &mem, Address addr);
+void unprotect_external_mappings(MemState &mem);
 bool is_protecting(MemState &state, Address addr, MemPerm *perm = nullptr);
 bool is_valid_addr(const MemState &state, Address addr);
+bool is_valid_addr_synced(MemState &state, Address addr);
+Address host_to_guest(const MemState &state, const void *host);
 bool is_valid_addr_range(const MemState &state, Address start, Address end);
+bool debug_safe_copy_guest(const MemState &state, Address addr, void *dst, uint32_t size);
+bool debug_safe_write_guest(MemState &state, Address addr, const void *src, uint32_t size);
+// In Page Table mode consecutive guest pages can have different host backings, so these walk pages.
+void memcpy_to_guest(MemState &mem, Address dst, const void *src, uint32_t size);
+void memcpy_from_guest(MemState &mem, void *dst, Address src, uint32_t size);
+void memmove_guest(MemState &mem, Address dst, Address src, uint32_t size); // guest to guest, overlap-safe
+void memset_guest(MemState &mem, Address dst, int ch, uint32_t size);
 bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcept;
+bool test_arm64_atomics_on(void *ptr);
+void set_fault_context_provider(std::string (*provider)());
+void set_fault_guest_registers_provider(bool (*provider)(uint32_t regs[16]));
 Block alloc_block(MemState &mem, uint32_t size, const char *name, Address start_addr = user_main_memory_start);
 Address alloc_at(MemState &state, Address address, uint32_t size, const char *name);
 Address try_alloc_at(MemState &state, Address address, uint32_t size, const char *name);

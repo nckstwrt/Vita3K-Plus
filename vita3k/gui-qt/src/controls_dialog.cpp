@@ -342,7 +342,7 @@ ControlsDialog::ControlsDialog(EmuEnvState &emuenv,
     setWindowFlag(Qt::WindowCloseButtonHint, true);
     setWindowFlag(Qt::WindowContextHelpButtonHint, false);
     setAttribute(Qt::WA_DeleteOnClose);
-    setWindowIcon(QIcon(QStringLiteral(":/Vita3K.png")));
+    setWindowIcon(QIcon(QStringLiteral(":/Vita3KPlus.png")));
     setMinimumWidth(1250);
     m_ui->settingsCategory->setFrameShape(QFrame::NoFrame);
     m_ui->settingsCategory->setFocusPolicy(Qt::NoFocus);
@@ -640,6 +640,7 @@ void ControlsDialog::build_hotkeys_page() {
     add_row(5, tr("Pinch Modifier"), m_hotkeys_page.btn_pinch_mod, m_hotkeys_page.btn_pinch_mod_alt);
     add_row(6, tr("Alternate Pinch In"), m_hotkeys_page.btn_alt_pinch_in, m_hotkeys_page.btn_alt_pinch_in_alt);
     add_row(7, tr("Alternate Pinch Out"), m_hotkeys_page.btn_alt_pinch_out, m_hotkeys_page.btn_alt_pinch_out_alt);
+    add_row(8, tr("Tilt Toward Pointer (Hold)"), m_hotkeys_page.btn_tilt, m_hotkeys_page.btn_tilt_alt);
 
     content_layout->addWidget(rows_widget);
     content_layout->addStretch();
@@ -762,6 +763,9 @@ void ControlsDialog::build_controller_page(int index) {
     behavior_layout->addLayout(analog_layout, 0, 1);
     t.chk_disable_motion = new QCheckBox(tr("Disable Motion Controls"), behavior_group);
     behavior_layout->addWidget(t.chk_disable_motion, 1, 0, 1, 2);
+    t.chk_swap_triggers = new QCheckBox(tr("Swap L1/R1 with L2/R2"), behavior_group);
+    t.chk_swap_triggers->setToolTip(tr("The controller's triggers press L1/R1 (the Vita's L and R buttons) and its shoulder buttons press L2/R2. Useful for racing games and shooters."));
+    behavior_layout->addWidget(t.chk_swap_triggers, 2, 0, 1, 2);
     settings_layout->addWidget(behavior_group);
     settings_layout->addStretch();
 
@@ -774,6 +778,9 @@ void ControlsDialog::build_controller_page(int index) {
     });
     connect(t.chk_disable_motion, &QCheckBox::toggled, this, [this](bool checked) {
         set_motion_disabled(checked);
+    });
+    connect(t.chk_swap_triggers, &QCheckBox::toggled, this, [this](bool checked) {
+        set_swap_triggers(checked);
     });
 
     t.bindings = {
@@ -829,6 +836,10 @@ void ControlsDialog::refresh_shared_controller_settings() {
             const QSignalBlocker check_blocker(tab.chk_disable_motion);
             tab.chk_disable_motion->setChecked(m_emuenv.cfg.disable_motion);
         }
+        if (tab.chk_swap_triggers) {
+            const QSignalBlocker swap_blocker(tab.chk_swap_triggers);
+            tab.chk_swap_triggers->setChecked(m_emuenv.cfg.controller_swap_triggers);
+        }
     }
 }
 
@@ -840,6 +851,12 @@ void ControlsDialog::set_analog_multiplier(float value) {
 
 void ControlsDialog::set_motion_disabled(bool disabled) {
     m_emuenv.cfg.disable_motion = disabled;
+    save_config();
+    refresh_shared_controller_settings();
+}
+
+void ControlsDialog::set_swap_triggers(bool swapped) {
+    m_emuenv.cfg.controller_swap_triggers = swapped;
     save_config();
     refresh_shared_controller_settings();
 }
@@ -877,6 +894,8 @@ void ControlsDialog::init_keyboard_bindings() {
         { m_hotkeys_page.btn_fullscreen_alt, &cfg.keyboard_gui_fullscreen_alt },
         { m_hotkeys_page.btn_toggle_touch, &cfg.keyboard_gui_toggle_touch },
         { m_hotkeys_page.btn_toggle_touch_alt, &cfg.keyboard_gui_toggle_touch_alt },
+        { m_hotkeys_page.btn_tilt, &cfg.keyboard_gui_tilt },
+        { m_hotkeys_page.btn_tilt_alt, &cfg.keyboard_gui_tilt_alt },
         { m_hotkeys_page.btn_tex_replace, &cfg.keyboard_toggle_texture_replacement },
         { m_hotkeys_page.btn_tex_replace_alt, &cfg.keyboard_toggle_texture_replacement_alt },
         { m_hotkeys_page.btn_screenshot, &cfg.keyboard_take_screenshot },
@@ -1170,6 +1189,7 @@ void ControlsDialog::set_controller_page_enabled(int index, bool enabled) {
         axis_binding.button->setEnabled(enabled);
     tab.slider_analog_multiplier->setEnabled(enabled);
     tab.chk_disable_motion->setEnabled(enabled);
+    tab.chk_swap_triggers->setEnabled(enabled);
     tab.btn_reset->setEnabled(enabled);
 }
 

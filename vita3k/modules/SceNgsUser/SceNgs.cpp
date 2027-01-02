@@ -19,8 +19,13 @@
 
 #include "../SceProcessmgr/SceProcessmgr.h"
 
+#include <kernel/state.h>
+#include <kernel/thread/thread_state.h>
+#include <mutex>
+#include <ngs/modules/envelope.h>
 #include <ngs/state.h>
 #include <ngs/system.h>
+#include <unordered_map>
 #include <util/log.h>
 #include <util/tracy.h>
 
@@ -57,6 +62,37 @@ struct SceNgsPatchDeliveryInfo {
 
 static_assert(sizeof(SceNgsPatchDeliveryInfo) == 20);
 
+static ngs::Voice *find_patch_source_voice(ngs::State &ngs, const MemState &mem, const Ptr<ngs::Patch> patch,
+    std::unique_lock<std::recursive_mutex> &scheduler_lock) {
+    for (ngs::System *system : ngs.systems) {
+        if (!system)
+            continue;
+
+        std::unique_lock<std::recursive_mutex> lock(system->voice_scheduler.mutex);
+        for (ngs::Rack *rack : system->racks) {
+            if (!rack)
+                continue;
+
+            for (const Ptr<ngs::Voice> &voice_handle : rack->voices) {
+                ngs::Voice *voice = voice_handle.get(mem);
+                if (!voice)
+                    continue;
+
+                for (const auto &output : voice->patches) {
+                    for (const Ptr<ngs::Patch> &owned : output) {
+                        if (owned.address() == patch.address()) {
+                            scheduler_lock = std::move(lock);
+                            return voice;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return nullptr;
+}
+
 enum SceNgsErrorCode : uint32_t {
     SCE_NGS_OK = 0,
     SCE_NGS_ERROR = 0x804A0001,
@@ -64,7 +100,8 @@ enum SceNgsErrorCode : uint32_t {
     SCE_NGS_ERROR_INVALID_STATE = 0x804A0010,
     SCE_NGS_ERROR_PARAM_OUT_OF_RANGE = 0x804A0009,
     SCE_NGS_ERROR_INVALID_HANDLE = 0x804A000C,
-    SCE_NGS_SIZE_MISMATCH = 0x804A000D
+    SCE_NGS_SIZE_MISMATCH = 0x804A000D,
+    SCE_NGS_ERROR_PATCH_NOT_AVAIL = 0x804A000E
 };
 
 enum SceNgsVoiceState : uint32_t {
@@ -218,9 +255,14 @@ EXPORT(SceInt32, sceNgsPatchGetInfo, ngs::Patch *patch, SceNgsPatchAudioPropInfo
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
 
-    ngs::Voice *source = patch->source.get(emuenv.mem);
+    std::unique_lock<std::recursive_mutex> scheduler_lock;
+    ngs::Voice *source = find_patch_source_voice(emuenv.ngs, emuenv.mem, Ptr<ngs::Patch>(patch, emuenv.mem), scheduler_lock);
+    if (!source) {
+        return RET_ERROR(SCE_NGS_ERROR);
+    }
+
     ngs::Voice *dest = patch->dest.get(emuenv.mem);
-    if (!source || !dest) {
+    if (!dest) {
         return RET_ERROR(SCE_NGS_ERROR);
     }
 
@@ -251,7 +293,8 @@ EXPORT(int, sceNgsPatchRemoveRouting, Ptr<ngs::Patch> patch) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
 
-    ngs::Voice *source = patch.get(emuenv.mem)->source.get(emuenv.mem);
+    std::unique_lock<std::recursive_mutex> scheduler_lock;
+    ngs::Voice *source = find_patch_source_voice(emuenv.ngs, emuenv.mem, patch, scheduler_lock);
     if (!source || !source->remove_patch(emuenv.mem, patch)) {
         return RET_ERROR(SCE_NGS_ERROR);
     }
@@ -327,7 +370,7 @@ EXPORT(SceInt32, sceNgsRackRelease, ngs::Rack *rack, Ptr<void> callback) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     std::unique_lock<std::recursive_mutex> lock(rack->system->voice_scheduler.mutex);
-    if (!rack->system->voice_scheduler.is_updating) {
+    if (!rack->system->voice_scheduler.is_updating && !callback) {
         ngs::release_rack(emuenv.ngs, emuenv.mem, rack->system, rack);
     } else if (!callback) {
         // wait for the update to finish
@@ -335,6 +378,7 @@ EXPORT(SceInt32, sceNgsRackRelease, ngs::Rack *rack, Ptr<void> callback) {
         // but I don't think this is allowed (and if it is I don't know how to prevent this)
         LOG_WARN_ONCE("sceNgsRackRelease called in a synchronous way during a ngs update, contact devs if your game softlocks now.");
 
+        guest_sched_release_for_block();
         rack->system->voice_scheduler.condvar.wait(lock);
         ngs::release_rack(emuenv.ngs, emuenv.mem, rack->system, rack);
     } else {
@@ -401,6 +445,7 @@ EXPORT(SceInt32, sceNgsSystemRelease, ngs::System *system) {
         if (system->voice_scheduler.is_updating) {
             LOG_WARN_ONCE("sceNgsSystemRelease called during a ngs update, contact devs if your game softlocks now.");
 
+            guest_sched_release_for_block();
             system->voice_scheduler.condvar.wait(lock);
         }
     }
@@ -431,6 +476,7 @@ EXPORT(SceUInt32, sceNgsSystemUpdate, ngs::System *system) {
         return 0;
     }
 
+    note_audio_thread(emuenv.kernel, thread_id, export_name);
     system->voice_scheduler.update(emuenv.kernel, emuenv.mem, thread_id);
 
     return SCE_NGS_OK;
@@ -666,6 +712,21 @@ EXPORT(SceInt32, sceNgsVoiceGetInfo, ngs::Voice *voice, SceNgsVoiceInfo *info) {
     const std::lock_guard<std::mutex> guard(*voice->voice_mutex);
 
     info->voice_state = ngsVoiceStateFromHLEState(voice);
+    constexpr bool NGS_GETINFO_WATCH = false;
+    if (NGS_GETINFO_WATCH) {
+        static std::unordered_map<const ngs::Voice *, SceUInt32> last_answer;
+        static std::mutex last_answer_mutex;
+        const std::lock_guard<std::mutex> lg(last_answer_mutex);
+        auto [it, inserted] = last_answer.try_emplace(voice, ~0u);
+        if (it->second != info->voice_state) {
+            const bool stale = info->voice_state != 0 && voice->state == ngs::VoiceState::VOICE_STATE_AVAILABLE;
+            LOG_DEBUG("[NGSLIFE] GetInfo voice={} answer 0x{:X} (was 0x{:X}) hle_state={} pending={} paused={} keyed_off={}{}",
+                fmt::ptr(voice), info->voice_state, it->second == ~0u ? 0xFFFFFFFF : it->second,
+                static_cast<int>(voice->state), voice->is_pending ? 1 : 0, voice->is_paused ? 1 : 0, voice->is_keyed_off ? 1 : 0,
+                stale ? "  *** NONZERO WHILE SCHEDULER-AVAILABLE - THIS SLOT CAN NEVER BE RECLAIMED ***" : "");
+            it->second = info->voice_state;
+        }
+    }
     info->num_modules = static_cast<SceUInt32>(voice->datas.size());
     info->num_inputs = static_cast<SceUInt32>(voice->inputs.inputs.size());
     info->num_outputs = voice->rack->vdef->output_count;
@@ -724,16 +785,18 @@ EXPORT(SceInt32, sceNgsVoiceGetOutputPatch, ngs::Voice *voice, const SceInt32 ou
     }
 
     if ((output_index >= static_cast<SceInt32>(voice->rack->vdef->output_count)) || (output_subindex >= voice->rack->patches_per_output)) {
-        return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
+        return RET_ERROR(SCE_NGS_ERROR_PATCH_NOT_AVAIL);
     }
 
     *patch = voice->patches[output_index][output_subindex];
-    if (!(*patch) || (patch->get(emuenv.mem))->output_sub_index == -1) {
+    const bool patch_missing = !(*patch) || (patch->get(emuenv.mem))->output_sub_index == -1;
+    if (patch_missing) {
         LOG_WARN_ONCE("Getting non-existen output patch port {}:{}", output_index, output_subindex);
         *patch = Ptr<ngs::Patch>(0);
     }
 
-    return 0;
+    // games test this result to decide whether to create the routing themselves
+    return patch_missing ? static_cast<SceInt32>(SCE_NGS_ERROR_PATCH_NOT_AVAIL) : SCE_NGS_OK;
 }
 
 EXPORT(int, sceNgsVoiceGetParamsOutOfRange) {
@@ -757,6 +820,20 @@ EXPORT(SceInt32, sceNgsVoiceGetStateData, ngs::Voice *voice, const SceUInt32 mod
     if (mem) {
         memset(mem, 0, mem_size);
         memcpy(mem, storage->guest_state_data.data(), std::min<std::size_t>(mem_size, storage->guest_state_data.size()));
+        constexpr bool NGS_ENVELOPE_STATE_WATCH = false;
+        if (NGS_ENVELOPE_STATE_WATCH && voice->rack->modules[module] && voice->rack->modules[module]->module_id() == 0x5CE3 && mem_size >= 8) {
+            static std::unordered_map<const void *, uint64_t> last_state;
+            static std::mutex last_state_mutex;
+            uint64_t head;
+            memcpy(&head, mem, sizeof(head));
+            const std::lock_guard<std::mutex> lg(last_state_mutex);
+            auto [it, fresh] = last_state.try_emplace(storage, ~0ull);
+            if (it->second != head) {
+                it->second = head;
+                const float *f = static_cast<const float *>(mem);
+                LOG_DEBUG("[NGSSTATE] envelope state read voice={} height={:.4f} pos={:.1f} size={}", fmt::ptr(voice), f[0], f[1], mem_size);
+            }
+        }
     }
 
     return SCE_NGS_OK;
@@ -771,13 +848,21 @@ EXPORT(SceInt32, sceNgsVoiceInit, ngs::Voice *voice, const SceNgsVoicePreset *pr
     if (!voice)
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
-    if (voice->state == ngs::VoiceState::VOICE_STATE_ACTIVE)
+    if (voice->state == ngs::VoiceState::VOICE_STATE_ACTIVE) {
+        LOG_WARN("[NGSLIFE] VoiceInit REFUSED: voice={} is ACTIVE", fmt::ptr(voice));
         return RET_ERROR(SCE_NGS_ERROR_INVALID_STATE);
+    }
 
     std::lock_guard<std::mutex> guard(*voice->voice_mutex);
 
     if (init_flags == SCE_NGS_VOICE_INIT_BASE || init_flags == SCE_NGS_VOICE_INIT_ALL) {
+        if (voice->is_paused || voice->is_pending || voice->is_keyed_off)
+            LOG_DEBUG("[NGSLIFE] VoiceInit voice={} clearing STALE flags (paused={} pending={} keyed_off={}) - these survived from before the re-init",
+                fmt::ptr(voice), voice->is_paused ? 1 : 0, voice->is_pending ? 1 : 0, voice->is_keyed_off ? 1 : 0);
         voice->state = ngs::VoiceState::VOICE_STATE_AVAILABLE;
+        voice->is_paused = false;
+        voice->is_pending = false;
+        voice->is_keyed_off = false;
     }
 
     if (init_flags & SCE_NGS_VOICE_INIT_ROUTING) {
@@ -812,6 +897,14 @@ EXPORT(SceInt32, sceNgsVoiceInit, ngs::Voice *voice, const SceNgsVoicePreset *pr
     return SCE_NGS_OK;
 }
 
+static bool voice_can_release(const MemState &mem, ngs::Voice &voice) {
+    for (size_t i = 0; i < voice.rack->modules.size(); i++) {
+        if (dynamic_cast<ngs::EnvelopeModule *>(voice.rack->modules[i].get()) && ngs::EnvelopeModule::can_release(mem, voice.datas[i]))
+            return true;
+    }
+    return false;
+}
+
 EXPORT(SceInt32, sceNgsVoiceKeyOff, ngs::Voice *voice) {
     TRACY_FUNC(sceNgsVoiceKeyOff, voice);
     if (!emuenv.cfg.current_config.ngs_enable) {
@@ -822,14 +915,25 @@ EXPORT(SceInt32, sceNgsVoiceKeyOff, ngs::Voice *voice) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
 
+    ngs::VoiceScheduler &scheduler = voice->rack->system->voice_scheduler;
+    const std::lock_guard<std::recursive_mutex> lock(scheduler.mutex);
+    if (voice->state != ngs::VoiceState::VOICE_STATE_ACTIVE)
+        return SCE_NGS_OK;
+    if (voice_can_release(emuenv.mem, *voice)) {
+        scheduler.off(emuenv.mem, voice);
+        return SCE_NGS_OK;
+    }
     voice->is_keyed_off = true;
-    voice->rack->system->voice_scheduler.off(emuenv.mem, voice);
-
-    // call the finish callback, I got no idea what the module id should be in this case
-    voice->invoke_callback(emuenv.kernel, emuenv.mem, thread_id, voice->finished_callback, voice->finished_callback_user_data, 0);
-
+    scheduler.off(emuenv.mem, voice);
     voice->is_keyed_off = false;
-    voice->rack->system->voice_scheduler.stop(emuenv.mem, voice);
+    if (scheduler.stop(emuenv.mem, voice)) {
+        ngs::OperationPending op;
+        op.type = ngs::PendingType::VoiceFinished;
+        op.system = voice->rack->system;
+        op.finished_data.voice = voice;
+        op.finished_data.play_count = voice->play_count;
+        scheduler.operations_pending.push(op);
+    }
     return SCE_NGS_OK;
 }
 
@@ -843,6 +947,7 @@ EXPORT(int, sceNgsVoiceKill, ngs::Voice *voice) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
 
+    voice->rack->system->voice_scheduler.cancel_finished_callback(voice);
     voice->rack->system->voice_scheduler.stop(emuenv.mem, voice);
 
     return 0;
@@ -928,8 +1033,13 @@ EXPORT(int, sceNgsVoicePause, ngs::Voice *voice) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
 
-    if (voice->is_paused)
-        return RET_ERROR(SCE_NGS_ERROR_INVALID_STATE);
+    if (voice->is_paused) {
+        static std::atomic<uint64_t> n{ 0 };
+        const uint64_t c = n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 3 || (c % 1024) == 0)
+            LOG_DEBUG("[NGSLIFE] pause of ALREADY-PAUSED voice={} ({} so far) - returning OK (was INVALID_STATE)", fmt::ptr(voice), c);
+        return SCE_NGS_OK;
+    }
 
     if (!voice->rack->system->voice_scheduler.pause(emuenv.mem, voice)) {
         return RET_ERROR(SCE_NGS_ERROR);
@@ -950,6 +1060,8 @@ EXPORT(SceUInt32, sceNgsVoicePlay, ngs::Voice *voice) {
 
     voice->is_pending = true;
     if (!voice->rack->system->voice_scheduler.play(emuenv.mem, voice)) {
+        // A refused play left is_pending set forever, so GetInfo could never report this voice AVAILABLE again.
+        voice->is_pending = false;
         return RET_ERROR(SCE_NGS_ERROR);
     }
     voice->is_pending = false;
@@ -967,8 +1079,13 @@ EXPORT(int, sceNgsVoiceResume, ngs::Voice *voice) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
 
-    if (!voice->is_paused)
-        return RET_ERROR(SCE_NGS_ERROR_INVALID_STATE);
+    if (!voice->is_paused) {
+        static std::atomic<uint64_t> n{ 0 };
+        const uint64_t c = n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 3 || (c % 4096) == 0)
+            LOG_DEBUG("[NGSLIFE] resume of NOT-PAUSED voice={} ({} so far) - returning OK (was INVALID_STATE)", fmt::ptr(voice), c);
+        return SCE_NGS_OK;
+    }
 
     if (!voice->rack->system->voice_scheduler.resume(emuenv.mem, voice)) {
         return RET_ERROR(SCE_NGS_ERROR);

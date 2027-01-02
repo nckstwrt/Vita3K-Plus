@@ -17,10 +17,13 @@
 
 #include <renderer/functions.h>
 
+#include <chrono>
+#include <cpu/functions.h>
 #include <renderer/profile.h>
 #include <renderer/texture_cache.h>
 
 #include <gxm/functions.h>
+#include <mem/functions.h>
 #include <mem/ptr.h>
 #include <util/align.h>
 #include <util/log.h>
@@ -28,6 +31,9 @@
 #include <algorithm>
 #include <cstring>
 #include <numeric>
+#ifdef _WIN32
+#include <excpt.h> // EXCEPTION_EXECUTE_HANDLER for the SEH-guarded texture reads
+#endif
 #if defined(__x86_64__) && !defined(__APPLE__)
 #include <xxh_x86dispatch.h>
 #else
@@ -38,8 +44,80 @@
 namespace renderer {
 namespace texture {
 
+// GPU writes don't trip write-protection, so keep hashing large textures
+static constexpr bool protect_only_is_sufficient = true;
+
 static uint64_t hash_data(const void *data, size_t size) {
     return XXH3_64bits(data, size);
+}
+
+static bool seh_xxh3_update(XXH3_state_t *state, const void *p, uint32_t n) {
+#ifdef _WIN32
+    __try {
+        XXH3_64bits_update(state, p, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    XXH3_64bits_update(state, p, n);
+    return true;
+#endif
+}
+
+static bool seh_memcpy(void *dst, const void *src, uint32_t n) {
+#ifdef _WIN32
+    __try {
+        memcpy(dst, src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    memcpy(dst, src, n);
+    return true;
+#endif
+}
+
+static uint32_t safe_copy_guest_range(const MemState &mem, Address addr, uint8_t *dst, uint32_t size) {
+    uint32_t off = 0;
+    while (off < size) {
+        const Address cur = addr + off;
+        const uint32_t page_left = 0x1000u - (cur & 0xFFFu);
+        const uint32_t remaining = size - off;
+        const uint32_t chunk = remaining < page_left ? remaining : page_left;
+        if (!is_valid_addr_range(mem, cur, cur + chunk))
+            break;
+        if (!seh_memcpy(dst + off, Ptr<const void>(cur).get(mem), chunk))
+            break;
+        off += chunk;
+    }
+    return off;
+}
+
+static uint64_t hash_guest_texture_bytes(const MemState &mem, Address addr, uint32_t size) {
+    if (!addr || size == 0)
+        return 0;
+    if (!mem.use_page_table)
+        return XXH3_64bits(Ptr<const void>(addr).get(mem), size);
+
+    static thread_local XXH3_state_t *state = XXH3_createState();
+    XXH3_64bits_reset(state);
+    uint32_t off = 0;
+    while (off < size) {
+        const Address cur = addr + off;
+        const uint32_t page_left = 0x1000u - (cur & 0xFFFu);
+        const uint32_t remaining = size - off;
+        const uint32_t chunk = remaining < page_left ? remaining : page_left;
+        // Same crash-safety as safe_copy_guest_range: seh_xxh3_update only catches a fault on Windows, so
+        // validate each page before reading it (the guest memory can be freed mid-flight on any platform).
+        if (!is_valid_addr_range(mem, cur, cur + chunk) || !seh_xxh3_update(state, Ptr<const void>(cur).get(mem), chunk)) {
+            LOG_WARN_ONCE("hash_guest_texture_bytes: fault reading guest texture 0x{:08X} at +0x{:X} (page-table buffer boundary / stale mapping) — hash truncated", addr, off);
+            break;
+        }
+        off += chunk;
+    }
+    return XXH3_64bits_digest(state);
 }
 
 static uint64_t hash_palette_data(const SceGxmTexture &texture, size_t count, const MemState &mem) {
@@ -53,8 +131,14 @@ uint64_t hash_texture_data(const SceGxmTexture &texture, uint32_t texture_size, 
     const Ptr<const void> data(texture.data_addr << 2);
     uint64_t data_hash = 0;
 
+    // the texture memory may have been freed by the game while this bind was queued
+    if (data.address() && !is_valid_addr_range(mem, data.address(), data.address() + texture_size)) {
+        LOG_WARN_ONCE("Texture data not in valid memory (addr=0x{:08X} size={}), not hashing", data.address(), texture_size);
+        return 0;
+    }
+
     if (data.address()) {
-        data_hash = hash_data(data.get(mem), texture_size);
+        data_hash = hash_guest_texture_bytes(mem, data.address(), texture_size);
     }
 
     switch (base_format) {
@@ -161,6 +245,34 @@ static void hash_unaligned_tiled(const uint8_t *data, uint32_t width, uint32_t h
     }
 }
 
+static bool seh_hash_unaligned_tiled(const uint8_t *data, uint32_t width, uint32_t height, uint32_t block_width, uint32_t block_height, uint32_t bpp, XXH3_state_t *hash_state) {
+#ifdef _WIN32
+    __try {
+        hash_unaligned_tiled(data, width, height, block_width, block_height, bpp, hash_state);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    hash_unaligned_tiled(data, width, height, block_width, block_height, bpp, hash_state);
+    return true;
+#endif
+}
+
+static bool seh_hash_arbitrary_swizzled(const uint8_t *data, uint32_t width, uint32_t height, uint32_t texture_width, uint32_t texture_height, uint32_t texture_size, XXH3_state_t *hash_state) {
+#ifdef _WIN32
+    __try {
+        hash_arbitrary_swizzled(data, width, height, texture_width, texture_height, texture_size, hash_state);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    hash_arbitrary_swizzled(data, width, height, texture_width, texture_height, texture_size, hash_state);
+    return true;
+#endif
+}
+
 uint64_t hash_texture_nostride(const SceGxmTexture &texture, const MemState &mem) {
     const SceGxmTextureFormat format = gxm::get_format(texture);
     const SceGxmTextureBaseFormat base_format = gxm::get_base_format(format);
@@ -200,7 +312,7 @@ uint64_t hash_texture_nostride(const SceGxmTexture &texture, const MemState &mem
 
     // special case
     if (gxm::is_yuv_format(base_format)) {
-        hash ^= hash_data(data.get(mem), gxm::texture_size_first_mip(texture));
+        hash ^= hash_guest_texture_bytes(mem, data.address(), gxm::texture_size_first_mip(texture));
         return hash;
     }
 
@@ -237,7 +349,7 @@ uint64_t hash_texture_nostride(const SceGxmTexture &texture, const MemState &mem
         // perform the computation with 64-bit integers for safety
         // I checked, width * height * bpp will always fit in a 32-bit unsigned integer
         uint32_t texture_size = (width * height * bpp) / 8;
-        hash ^= hash_data(data.get(mem), texture_size);
+        hash ^= hash_guest_texture_bytes(mem, data.address(), texture_size);
         return hash;
     }
 
@@ -251,10 +363,12 @@ uint64_t hash_texture_nostride(const SceGxmTexture &texture, const MemState &mem
         uint32_t block_stride_in_bytes = (stride_in_pixels * block_height * bpp) / 8;
         uint32_t block_width_in_bytes = (width * block_height * bpp) / 8;
         uint32_t nb_blocks_y = height / block_height;
-        const uint8_t *data_loc = data.get(mem);
         for (uint32_t block_y = 0; block_y < nb_blocks_y; block_y++) {
-            XXH3_64bits_update(hash_state, data_loc, block_width_in_bytes);
-            data_loc += block_stride_in_bytes;
+            const void *row = Ptr<const void>(data.address() + block_y * block_stride_in_bytes).get(mem);
+            if (!seh_xxh3_update(hash_state, row, block_width_in_bytes)) {
+                LOG_WARN_ONCE("texture hash (strided): fault reading guest 0x{:08X} row {} (page-table) — hash truncated", data.address(), block_y);
+                break;
+            }
         }
 
         hash ^= XXH3_64bits_digest(hash_state);
@@ -263,7 +377,8 @@ uint64_t hash_texture_nostride(const SceGxmTexture &texture, const MemState &mem
 
     if (texture.texture_type() == SCE_GXM_TEXTURE_TILED) {
         // some side tiles have non-used pixels
-        hash_unaligned_tiled(data.get(mem), width, height, block_width, block_height, bpp, hash_state);
+        if (!seh_hash_unaligned_tiled(data.get(mem), width, height, block_width, block_height, bpp, hash_state))
+            LOG_WARN_ONCE("texture hash (tiled): fault reading guest 0x{:08X} (page-table) — hash truncated", data.address());
 
         hash ^= XXH3_64bits_digest(hash_state);
         return hash;
@@ -274,7 +389,8 @@ uint64_t hash_texture_nostride(const SceGxmTexture &texture, const MemState &mem
     const uint32_t texture_width = next_power_of_two(width);
     const uint32_t texture_height = next_power_of_two(height);
     const uint32_t texture_size = (texture_width * texture_height * bpp) / 8;
-    hash_arbitrary_swizzled(data.get(mem), width, height, texture_width, texture_height, texture_size, hash_state);
+    if (!seh_hash_arbitrary_swizzled(data.get(mem), width, height, texture_width, texture_height, texture_size, hash_state))
+        LOG_WARN_ONCE("texture hash (swizzled): fault reading guest 0x{:08X} (page-table) — hash truncated", data.address());
     hash ^= XXH3_64bits_digest(hash_state);
     return hash;
 }
@@ -287,8 +403,62 @@ uint16_t get_upload_mip(const uint16_t true_mip, const uint16_t width, const uin
 
 using namespace texture;
 
+TextureCache::ContentKey TextureCache::content_key(TextureGxmDataRepr shape, const uint64_t hash, const uint64_t palette_hash) {
+    shape[2] = 0;
+    ContentKey key;
+    key.hash = hash;
+    key.palette_hash = palette_hash;
+    key.shape = shape;
+    return key;
+}
+
+TextureCache::ContentKey TextureCache::registered_key(const TextureCacheInfo &info) {
+    return content_key(std::bit_cast<TextureGxmDataRepr>(info.texture), info.registered_hash, info.registered_palette_hash);
+}
+
+void TextureCache::remember_content(TextureCacheInfo &info) {
+    forget_content(info);
+    if (!info.use_hash || info.texture_size == 0)
+        return;
+    info.registered_hash = info.hash;
+    info.registered_palette_hash = info.palette_hash;
+    info.content_registered = true;
+    content_lookup[registered_key(info)] = &info;
+}
+
+void TextureCache::forget_content(TextureCacheInfo &info) {
+    if (!info.content_registered)
+        return;
+    const auto it = content_lookup.find(registered_key(info));
+    if (it != content_lookup.end() && it->second == &info)
+        content_lookup.erase(it);
+    info.content_registered = false;
+}
+
+bool TextureCache::content_left_address(const TextureCacheInfo &info, const MemState &mem) {
+    return !info.content_registered || (hash_texture_data(info.texture, info.texture_size, mem) ^ 1) != info.registered_hash;
+}
+
+void TextureCache::move_entry(TextureCacheInfo &info, const TextureGxmDataRepr &texture_repr, const uint32_t texture_size, const uint64_t hash) {
+    erase_key(info);
+    texture_lookup[texture_repr] = &info;
+    info.texture = std::bit_cast<SceGxmTexture>(texture_repr);
+    info.texture_size = texture_size;
+    info.hash = hash;
+    info.use_hash = true;
+    info.dirty = false;
+    info.last_hash_scene = current_scene;
+}
+
+void TextureCache::erase_key(const TextureCacheInfo &info) {
+    const auto it = texture_lookup.find(std::bit_cast<TextureGxmDataRepr>(info.texture));
+    if (it != texture_lookup.end() && it->second == &info)
+        texture_lookup.erase(it);
+}
+
 bool TextureCache::init(const bool hashless_texture_cache, const fs::path &texture_folder, std::string_view game_id, const size_t sampler_cache_size) {
     use_protect = hashless_texture_cache;
+    content_lookup.clear();
 
     // initialize the texture queue
     texture_queue.init(TextureCacheSize);
@@ -337,11 +507,33 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
     uint8_t *texture_data = data.get(mem);
 
     if (!texture_data) {
+        LOG_ERROR_ONCE("Texture data at 0x{:X} is not mapped ({}x{} format 0x{:X}) - keeping the previous texture content", gxm_texture.data_addr << 2, width, height, fmt::underlying(fmt));
         return;
     }
 
-    std::vector<uint8_t> texture_data_decompressed;
-    std::vector<uint8_t> texture_pixels_lineared;
+    static thread_local std::vector<uint8_t> texture_staging;
+    if (mem.use_page_table) {
+        uint32_t total_size = gxm::texture_size(gxm_texture);
+        const auto tt = gxm_texture.texture_type();
+        if (tt == SCE_GXM_TEXTURE_CUBE || tt == SCE_GXM_TEXTURE_CUBE_ARBITRARY) {
+            const uint32_t face = gxm::texture_size_first_mip(gxm_texture);
+            const uint32_t safe_cube = 6u * (2u * face + 2048u); // 6 faces x (mip-chain slack + 2048 face align)
+            total_size = std::max(total_size, safe_cube);
+        }
+        if (total_size > 0) {
+            constexpr uint32_t staging_pad = 0x4000; // absorb minor decode overshoot past texture_size
+            texture_staging.assign(static_cast<size_t>(total_size) + staging_pad, 0);
+            const uint32_t copied = safe_copy_guest_range(mem, data.address(), texture_staging.data(), total_size);
+            if (copied < total_size)
+                LOG_WARN_ONCE("upload_texture: guest texture 0x{:08X} size 0x{:X}: only 0x{:X} bytes readable (page-table buffer boundary) — tail zero-filled", data.address(), total_size, copied);
+            texture_data = texture_staging.data();
+        }
+    }
+
+    std::vector<uint8_t> &texture_data_decompressed = scratch_decompressed;
+    std::vector<uint8_t> &texture_pixels_lineared = scratch_lineared;
+    texture_data_decompressed.clear();
+    texture_pixels_lineared.clear();
 
     const void *pixels = nullptr;
 
@@ -436,6 +628,16 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
         pixels_per_stride = align(pixels_per_stride, align_width);
         memory_height = align(memory_height, align_height);
 
+        // A queued bind can be processed after the game released the staging memory, and reading it crashes on decommitted.
+        {
+            const uint32_t src_read_size = (pixels_per_stride * memory_height * gxm::bits_per_pixel(base_format)) / 8;
+            const Address src_address = (gxm_texture.data_addr << 2) + total_source_so_far;
+            if (src_read_size > 0 && !is_valid_addr_range(mem, src_address, src_address + src_read_size)) {
+                LOG_WARN("Texture upload source is not in valid memory (addr=0x{:08X} size={}), skipping upload", src_address, src_read_size);
+                break;
+            }
+        }
+
         // perform all needed conversions (formats not supported by modern GPUs)
         switch (base_format) {
         case SCE_GXM_TEXTURE_BASE_FORMAT_P4:
@@ -491,14 +693,16 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             pixels = texture_data_decompressed.data();
             break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10:
-            // don't change what openGL is doing (which is completely wrong)
-            if (!is_vulkan || support_a2rgb10) {
+            // openGL keeps its (wrong) path
+            if (!is_vulkan) {
                 LOG_INFO_ONCE("Your device support SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10");
                 break;
             }
             texture_data_decompressed.resize(pixels_per_stride * memory_height * 8);
             convert_u2f10f10f10_to_f16f16f16f16(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height, fmt);
             pixels = texture_data_decompressed.data();
+            bytes_per_pixel = 8;
+            bpp = 64;
             upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_F16F16F16F16;
             break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_X8U24:
@@ -526,15 +730,17 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_F32;
             break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P2:
-        case SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3:
+        case SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3: {
+            const bool is_p3 = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3;
+            const auto yuv_swizzle = static_cast<SceGxmTextureSwizzleYUV420Mode>(fmt & SCE_GXM_TEXTURE_SWIZZLE_MASK);
+            const bool v_plane_first = is_p3 && (yuv_swizzle == SCE_GXM_TEXTURE_SWIZZLE_YVU_CSC0 || yuv_swizzle == SCE_GXM_TEXTURE_SWIZZLE_YVU_CSC1);
             texture_data_decompressed.resize(pixels_per_stride * memory_height * 4);
-            yuv420_texture_to_rgb(yuv_conversion_cache, texture_data_decompressed.data(),
-                static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height, layout_width, layout_height,
-                base_format == SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3);
+            yuv420_texture_to_rgb(yuv_conversion_cache, texture_data_decompressed.data(), static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height, layout_width, layout_height, is_p3, v_plane_first);
             pixels = texture_data_decompressed.data();
             bpp = 32;
             upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8;
             break;
+        }
         default:
             break;
         }
@@ -610,6 +816,12 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             texture_data += total_source_so_far - source_unaligned_size;
         }
     }
+
+    // one very large texture should not keep its buffers forever
+    if (texture_data_decompressed.capacity() > 32u * 1024 * 1024)
+        std::vector<uint8_t>().swap(texture_data_decompressed);
+    if (texture_pixels_lineared.capacity() > 32u * 1024 * 1024)
+        std::vector<uint8_t>().swap(texture_pixels_lineared);
 }
 
 // remove everything related to the sampler state
@@ -642,6 +854,11 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         for (int i = 0; i < 4; i++)
             texture_repr[i] &= mask[i];
     }
+    const SceGxmTextureBaseFormat key_base_format = gxm::get_base_format(gxm::get_format(gxm_texture));
+    const bool paletted = gxm::is_paletted_format(key_base_format) && gxm_texture.palette_addr != 0;
+    const uint64_t palette_hash = paletted ? hash_guest_texture_bytes(mem, gxm_texture.palette_addr << 6, (key_base_format == SCE_GXM_TEXTURE_BASE_FORMAT_P4 ? 16 : 256) * sizeof(uint32_t)) : 0;
+    if (paletted)
+        texture_repr[3] = (texture_repr[3] & ~0x03FFFFFFu) | (static_cast<uint32_t>(palette_hash) & 0x03FFFFFFu);
     auto gxm_it = texture_lookup.find(texture_repr);
     if (gxm_it != texture_lookup.end())
         // we found the texture in the cache
@@ -653,45 +870,69 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
     TextureCacheInfo *info;
     if (cached_gxm_texture_index == -1) {
         // Texture not found in cache.
-        // get the least recently used texture, which info_list_head points to
-        info = texture_queue.get_lru();
-        index = info->index;
-        if (info->texture_size > 0) {
-            // Cache is full.
-            LOG_WARN_ONCE("Texture cache is full. Starting to replace textures");
-            texture_lookup.erase(std::bit_cast<TextureGxmDataRepr>(info->texture));
-        }
-        texture_lookup[texture_repr] = info;
-
-        configure = true;
-        upload = true;
-        // only hash the first mips, assume no game would modify other mips (and faces) without modifying the first one
-        info->texture_size = gxm::texture_size_first_mip(gxm_texture);
-        // use the texture_repr representation, it contains everything we need and we can use it to erase the key
-        // from texture_lookup later
-        info->texture = std::bit_cast<SceGxmTexture>(texture_repr);
+        // track the WHOLE mip chain, not just the first level
+        uint32_t texture_size = gxm::texture_size(gxm_texture);
+        if (texture_size > 0 && !is_valid_addr_range(mem, gxm_texture.data_addr << 2, (gxm_texture.data_addr << 2) + texture_size))
+            texture_size = gxm::texture_size_first_mip(gxm_texture);
 
         // To prevent protecting too commonly accessed data that belongs to the page where the texture also resides
         // (for example, uniform buffer value and texture data got mixed, so page faults are triggered too many, it's not always good).
         // This works under the assumption that once this big enough texture decided to modify. It will have to modify either all of its data,
         // or replace with an entire new texture.
         bool should_use_hash = true;
-        if (use_protect && info->texture_size >= mem.host_page_size * 4) {
+        if (use_protect && texture_size >= mem.host_page_size * 4) {
             range_protect_begin = align(gxm_texture.data_addr << 2, mem.host_page_size);
-            range_protect_end = align_down((gxm_texture.data_addr << 2) + info->texture_size, mem.host_page_size);
+            range_protect_end = align_down((gxm_texture.data_addr << 2) + texture_size, mem.host_page_size);
 
             if (range_protect_end - range_protect_begin >= mem.host_page_size * 4) {
-                should_use_hash = false;
+                should_use_hash = protect_only_is_sufficient;
             }
         }
 
-        info->use_hash = should_use_hash;
-        if (info->use_hash) {
+        uint64_t hash = 0;
+        if (should_use_hash) {
             if (import_textures || export_textures)
-                info->hash = hash_texture_nostride(gxm_texture, mem);
+                hash = hash_texture_nostride(gxm_texture, mem);
             else
                 // the xor 1 is to make sure it won't be the same as hash_texture_nostride
-                info->hash = hash_texture_data(gxm_texture, info->texture_size, mem) ^ 1;
+                hash = hash_texture_data(gxm_texture, texture_size, mem) ^ 1;
+        }
+
+        TextureCacheInfo *duplicate_of = nullptr;
+        if (should_use_hash && !import_textures && !export_textures) {
+            const ContentKey key = content_key(texture_repr, hash, palette_hash);
+            const auto duplicate = content_lookup.find(key);
+            if (duplicate != content_lookup.end() && duplicate->second->texture_size > 0 && registered_key(*duplicate->second) == key)
+                duplicate_of = duplicate->second;
+        }
+        // a paletted entry no longer has the palette address its content check would need
+        if (move_duplicate_texture_content && duplicate_of && !gxm::is_paletted_format(key_base_format) && content_left_address(*duplicate_of, mem)) {
+            info = duplicate_of;
+            index = info->index;
+            move_entry(*info, texture_repr, texture_size, hash);
+            configure = false;
+            upload = false;
+        } else {
+            // get the least recently used texture, which info_list_head points to
+            info = texture_queue.get_lru();
+            index = info->index;
+            forget_content(*info);
+            if (info->texture_size > 0) {
+                // Cache is full.
+                LOG_WARN_ONCE("Texture cache is full. Starting to replace textures");
+                erase_key(*info);
+            }
+            texture_lookup[texture_repr] = info;
+
+            configure = true;
+            upload = true;
+            info->texture_size = texture_size;
+            info->texture = std::bit_cast<SceGxmTexture>(texture_repr);
+            info->palette_hash = palette_hash;
+            info->use_hash = should_use_hash;
+            info->last_hash_scene = current_scene;
+            if (info->use_hash)
+                info->hash = hash;
         }
     } else {
         // Texture is cached.
@@ -699,17 +940,41 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         info = gxm_it->second;
         configure = false;
         if (info->use_hash) {
-            const uint64_t previous_hash = info->hash;
-            if (import_textures || export_textures)
-                info->hash = hash_texture_nostride(gxm_texture, mem);
-            else
-                info->hash = hash_texture_data(gxm_texture, info->texture_size, mem) ^ 1;
+            if (current_scene != 0 && info->last_hash_scene == current_scene) {
+                upload = false;
+            } else {
+                info->last_hash_scene = current_scene;
+                const uint64_t previous_hash = info->hash;
+                if (import_textures || export_textures)
+                    info->hash = hash_texture_nostride(gxm_texture, mem);
+                else
+                    info->hash = hash_texture_data(gxm_texture, info->texture_size, mem) ^ 1;
 
-            upload = previous_hash != info->hash;
+                upload = previous_hash != info->hash;
+            }
         } else {
             range_protect_begin = align(gxm_texture.data_addr << 2, mem.host_page_size);
             range_protect_end = align_down((gxm_texture.data_addr << 2) + info->texture_size, mem.host_page_size);
             upload = info->dirty;
+        }
+        if (paletted && info->palette_hash != palette_hash) {
+            info->palette_hash = palette_hash;
+            upload = true;
+        }
+        if (move_into_rewritten_address && upload && info->use_hash && !import_textures && !export_textures && !gxm::is_paletted_format(key_base_format)) {
+            const ContentKey key = content_key(texture_repr, info->hash, palette_hash);
+            const auto holder = content_lookup.find(key);
+            if (holder != content_lookup.end() && holder->second != info && holder->second->texture_size > 0 && registered_key(*holder->second) == key
+                && content_left_address(*holder->second, mem)) {
+                TextureCacheInfo *const target = holder->second;
+                const uint64_t new_hash = info->hash;
+                if (info->content_registered)
+                    info->hash = info->registered_hash;
+                move_entry(*target, texture_repr, info->texture_size, new_hash);
+                info = target;
+                index = info->index;
+                upload = false;
+            }
         }
     }
     current_info = info;
@@ -778,18 +1043,24 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             export_done();
         if (importing_texture)
             import_done();
+
+        if (info->use_hash && !import_textures && !export_textures)
+            remember_content(*info);
+        else
+            forget_content(*info);
     }
     importing_texture = false;
 
     // set the texture as the mru
+    info->last_use_frame = current_frame;
     texture_queue.set_as_mru(info);
 
     // retrieve the appropriate sampler if needed
     if (use_sampler_cache)
-        cache_and_bind_sampler(gxm_texture);
+        cache_and_bind_sampler(gxm_texture, !texture_supports_linear_filter());
 }
 
-int TextureCache::cache_and_bind_sampler(const SceGxmTexture &gxm_texture, bool is_depth) {
+int TextureCache::cache_and_bind_sampler(const SceGxmTexture &gxm_texture, bool force_nearest) {
     uint32_t compact_repr = 0;
     if (gxm_texture.texture_type() != SCE_GXM_TEXTURE_LINEAR_STRIDED) {
         compact_repr = 0b01
@@ -809,9 +1080,9 @@ int TextureCache::cache_and_bind_sampler(const SceGxmTexture &gxm_texture, bool 
             | (gxm_texture.mag_filter << 8);
     }
 
-    // the depth part only matters if we can't apply linear filtering to it
-    is_depth &= !support_depth_linear_filtering;
-    compact_repr |= (static_cast<uint32_t>(is_depth) << 23);
+    compact_repr |= (static_cast<uint32_t>(force_nearest) << 23);
+    // configure_sampler only enables anisotropy on textures with a mip chain
+    compact_repr |= (static_cast<uint32_t>(gxm_texture.true_mip_count() > 1) << 24);
 
     auto it = sampler_lookup.find(compact_repr);
     if (it != sampler_lookup.end()) {
@@ -831,7 +1102,7 @@ int TextureCache::cache_and_bind_sampler(const SceGxmTexture &gxm_texture, bool 
     sampler_lookup[compact_repr] = info;
 
     info->value = compact_repr;
-    configure_sampler(info->index, gxm_texture, is_depth);
+    configure_sampler(info->index, gxm_texture, force_nearest);
     last_bound_sampler_index = info->index;
     return last_bound_sampler_index;
 }

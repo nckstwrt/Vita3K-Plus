@@ -30,7 +30,7 @@ void sync_clipping(VKContext &context) {
     if (!context.render_target)
         return;
 
-    const float res_multiplier = context.state.res_multiplier;
+    const float res_multiplier = context.state.res_multiplier * context.surface_downscale;
 
     const int scissor_x = context.record.region_clip_min.x;
     const int scissor_y = context.record.region_clip_min.y;
@@ -70,6 +70,16 @@ void sync_clipping(VKContext &context) {
         context.scissor.offset.y = 0;
     }
 
+    if (context.macrotile_replay.active) {
+        const int32_t tile_x0 = static_cast<int32_t>(context.macrotile_replay.pass_x) * context.render_target->macroblock_width;
+        const int32_t tile_y0 = static_cast<int32_t>(context.macrotile_replay.pass_y) * context.render_target->macroblock_height;
+        const int32_t x0 = std::max(context.scissor.offset.x, tile_x0);
+        const int32_t y0 = std::max(context.scissor.offset.y, tile_y0);
+        const int32_t x1 = std::min(context.scissor.offset.x + static_cast<int32_t>(context.scissor.extent.width), tile_x0 + static_cast<int32_t>(context.render_target->macroblock_width));
+        const int32_t y1 = std::min(context.scissor.offset.y + static_cast<int32_t>(context.scissor.extent.height), tile_y0 + static_cast<int32_t>(context.render_target->macroblock_height));
+        context.scissor = vk::Rect2D{ { x0, y0 }, { static_cast<uint32_t>(std::max(x1 - x0, 0)), static_cast<uint32_t>(std::max(y1 - y0, 0)) } };
+    }
+
     if (!context.is_recording)
         return;
 
@@ -90,20 +100,32 @@ void sync_stencil_func(VKContext &context, const bool is_back) {
         face = vk::StencilFaceFlagBits::eFrontAndBack;
         state = &context.record.front_stencil_state_values;
     } else {
-        face = is_back ? vk::StencilFaceFlagBits::eBack : vk::StencilFaceFlagBits::eFront;
+        // GXM gives its front two-sided state to clockwise triangles
+        face = is_back ? vk::StencilFaceFlagBits::eFront : vk::StencilFaceFlagBits::eBack;
         state = is_back ? &context.record.back_stencil_state_values : &context.record.front_stencil_state_values;
     }
 
-    context.render_cmd.setStencilCompareMask(face, state->compare_mask);
+    const bool vulkan_front = face != vk::StencilFaceFlags(vk::StencilFaceFlagBits::eBack);
+    context.render_cmd.setStencilCompareMask(face, (context.stencil_compare_mask_zeroed && vulkan_front) ? 0 : state->compare_mask);
     context.render_cmd.setStencilReference(face, state->ref);
     context.render_cmd.setStencilWriteMask(face, state->write_mask);
+}
+
+// Turnip decides LRZ writes from the blend state alone
+bool fetch_draw_stops_lrz_write(const VKState &state, const GxmRecordState &record, const SceGxmProgram &fragment_program) {
+    return state.is_mesa_turnip && state.features.direct_fragcolor && fragment_program.is_frag_color_used() && !fragment_program.has_no_effect()
+        && record.front_side_fragment_program_mode != SCE_GXM_FRAGMENT_PROGRAM_DISABLED
+        && record.front_depth_write_mode == SCE_GXM_DEPTH_WRITE_ENABLED
+        && record.front_stencil_state_op.func == SCE_GXM_STENCIL_FUNC_ALWAYS
+        && (record.two_sided != SCE_GXM_TWO_SIDED_ENABLED || record.back_stencil_state_op.func == SCE_GXM_STENCIL_FUNC_ALWAYS);
 }
 
 void sync_depth_bias(VKContext &context) {
     if (!context.is_recording)
         return;
 
-    context.render_cmd.setDepthBias(static_cast<float>(context.record.depth_bias_unit), 0.0, static_cast<float>(context.record.depth_bias_slope));
+    // The slope factor applies per raster pixel
+    context.render_cmd.setDepthBias(static_cast<float>(context.record.depth_bias_unit), 0.0, static_cast<float>(context.record.depth_bias_slope) * context.state.res_multiplier);
 }
 
 void sync_depth_data(VKContext &context) {
@@ -168,6 +190,12 @@ void sync_viewport_flat(VKContext &context) {
 
     if (!context.is_recording)
         return;
+    constexpr bool log_gxm_scene_viewport = false; // pairs with log_gxm_scene_state in context.cpp
+    if (log_gxm_scene_viewport && !context.gxmscene_viewport_logged) {
+        context.gxmscene_viewport_logged = true;
+        LOG_INFO("[GXMSCENE]   FLAT viewport x={} y={} w={} h={}",
+            context.viewport.x, context.viewport.y, context.viewport.width, context.viewport.height);
+    }
     context.render_cmd.setViewport(0, context.viewport);
 }
 
@@ -181,7 +209,7 @@ void sync_viewport_real(VKContext &context, const float xOffset, const float yOf
     const float x = xOffset - std::abs(xScale);
     const float y = yOffset - yScale;
 
-    const float res_multiplier = context.state.res_multiplier;
+    const float res_multiplier = context.state.res_multiplier * context.surface_downscale;
 
     // https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkViewport.html
     // https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html#vertexpostproc-viewport
@@ -199,6 +227,15 @@ void sync_viewport_real(VKContext &context, const float xOffset, const float yOf
 
     if (!context.is_recording)
         return;
+    constexpr bool log_gxm_scene_viewport = false; // pairs with log_gxm_scene_state in context.cpp
+    if (log_gxm_scene_viewport && !context.gxmscene_viewport_logged) {
+        context.gxmscene_viewport_logged = true;
+        LOG_INFO("[GXMSCENE]   GUEST viewport x={} y={} w={} h={} (xOffset={} yOffset={} xScale={} yScale={}) rt extent={}x{}",
+            context.viewport.x, context.viewport.y, context.viewport.width, context.viewport.height,
+            xOffset, yOffset, xScale, yScale,
+            context.render_target ? context.render_target->width : 0,
+            context.render_target ? context.render_target->height : 0);
+    }
     context.render_cmd.setViewport(0, context.viewport);
 }
 

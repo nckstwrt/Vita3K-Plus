@@ -52,6 +52,8 @@ struct EmulatorConfigFields {
     jfieldID vSync = nullptr;
     jfieldID anisotropicFiltering = nullptr;
     jfieldID asyncPipelineCompilation = nullptr;
+    jfieldID accurateThreadScheduling = nullptr;
+    jfieldID guestCores = nullptr;
     jfieldID exportTextures = nullptr;
     jfieldID importTextures = nullptr;
     jfieldID exportAsPng = nullptr;
@@ -65,6 +67,7 @@ struct EmulatorConfigFields {
     jfieldID ngsEnable = nullptr;
     jfieldID disableMotion = nullptr;
     jfieldID controllerAnalogMultiplier = nullptr;
+    jfieldID controllerSwapTriggers = nullptr;
     jfieldID controllerBinds = nullptr;
     jfieldID controllerAxisBinds = nullptr;
     jfieldID frontCameraType = nullptr;
@@ -137,6 +140,8 @@ EmulatorConfigFields resolve_config_fields(JNIEnv *env) {
     fields.vSync = env->GetFieldID(fields.cls, "vSync", "Z");
     fields.anisotropicFiltering = env->GetFieldID(fields.cls, "anisotropicFiltering", "I");
     fields.asyncPipelineCompilation = env->GetFieldID(fields.cls, "asyncPipelineCompilation", "Z");
+    fields.accurateThreadScheduling = env->GetFieldID(fields.cls, "accurateThreadScheduling", "Z");
+    fields.guestCores = env->GetFieldID(fields.cls, "guestCores", "I");
     fields.exportTextures = env->GetFieldID(fields.cls, "exportTextures", "Z");
     fields.importTextures = env->GetFieldID(fields.cls, "importTextures", "Z");
     fields.exportAsPng = env->GetFieldID(fields.cls, "exportAsPng", "Z");
@@ -150,6 +155,7 @@ EmulatorConfigFields resolve_config_fields(JNIEnv *env) {
     fields.ngsEnable = env->GetFieldID(fields.cls, "ngsEnable", "Z");
     fields.disableMotion = env->GetFieldID(fields.cls, "disableMotion", "Z");
     fields.controllerAnalogMultiplier = env->GetFieldID(fields.cls, "controllerAnalogMultiplier", "F");
+    fields.controllerSwapTriggers = env->GetFieldID(fields.cls, "controllerSwapTriggers", "Z");
     fields.controllerBinds = env->GetFieldID(fields.cls, "controllerBinds", "[I");
     fields.controllerAxisBinds = env->GetFieldID(fields.cls, "controllerAxisBinds", "[I");
     fields.frontCameraType = env->GetFieldID(fields.cls, "frontCameraType", "I");
@@ -317,6 +323,8 @@ void fill_config_object(JNIEnv *env, jobject obj, const EmulatorConfigFields &fi
     env->SetBooleanField(obj, fields.vSync, current_config.v_sync);
     env->SetIntField(obj, fields.anisotropicFiltering, static_cast<jint>(current_config.anisotropic_filtering));
     env->SetBooleanField(obj, fields.asyncPipelineCompilation, current_config.async_pipeline_compilation);
+    env->SetBooleanField(obj, fields.accurateThreadScheduling, current_config.accurate_thread_scheduling);
+    env->SetIntField(obj, fields.guestCores, static_cast<jint>(current_config.guest_cores));
     env->SetBooleanField(obj, fields.exportTextures, current_config.export_textures);
     env->SetBooleanField(obj, fields.importTextures, current_config.import_textures);
     env->SetBooleanField(obj, fields.exportAsPng, current_config.export_as_png);
@@ -338,6 +346,7 @@ void fill_config_object(JNIEnv *env, jobject obj, const EmulatorConfigFields &fi
     env->SetBooleanField(obj, fields.ngsEnable, current_config.ngs_enable);
     env->SetBooleanField(obj, fields.disableMotion, config.disable_motion);
     env->SetFloatField(obj, fields.controllerAnalogMultiplier, config.controller_analog_multiplier);
+    env->SetBooleanField(obj, fields.controllerSwapTriggers, config.controller_swap_triggers);
     set_int_array_field(env, obj, fields.controllerBinds, normalized_controller_binds(config));
     set_int_array_field(env, obj, fields.controllerAxisBinds, normalized_controller_axis_binds(config));
     env->SetIntField(obj, fields.frontCameraType, static_cast<jint>(config.front_camera_type));
@@ -459,6 +468,8 @@ void read_config_object(JNIEnv *env, jobject obj, const EmulatorConfigFields &fi
     current_config.v_sync = env->GetBooleanField(obj, fields.vSync) != JNI_FALSE;
     current_config.anisotropic_filtering = static_cast<int>(env->GetIntField(obj, fields.anisotropicFiltering));
     current_config.async_pipeline_compilation = env->GetBooleanField(obj, fields.asyncPipelineCompilation) != JNI_FALSE;
+    current_config.accurate_thread_scheduling = env->GetBooleanField(obj, fields.accurateThreadScheduling) != JNI_FALSE;
+    current_config.guest_cores = static_cast<int>(env->GetIntField(obj, fields.guestCores));
     current_config.export_textures = env->GetBooleanField(obj, fields.exportTextures) != JNI_FALSE;
     current_config.import_textures = env->GetBooleanField(obj, fields.importTextures) != JNI_FALSE;
     current_config.export_as_png = env->GetBooleanField(obj, fields.exportAsPng) != JNI_FALSE;
@@ -484,6 +495,7 @@ void read_config_object(JNIEnv *env, jobject obj, const EmulatorConfigFields &fi
     current_config.ngs_enable = env->GetBooleanField(obj, fields.ngsEnable) != JNI_FALSE;
     config.disable_motion = env->GetBooleanField(obj, fields.disableMotion) != JNI_FALSE;
     config.controller_analog_multiplier = env->GetFloatField(obj, fields.controllerAnalogMultiplier);
+    config.controller_swap_triggers = env->GetBooleanField(obj, fields.controllerSwapTriggers) != JNI_FALSE;
     read_int_array_field(env, obj, fields.controllerBinds, config.controller_binds);
     read_int_array_field(env, obj, fields.controllerAxisBinds, config.controller_axis_binds);
     config.front_camera_type = static_cast<int>(env->GetIntField(obj, fields.frontCameraType));
@@ -606,7 +618,7 @@ int get_default_supported_memory_mapping_mask(EmuEnvState *emuenv) {
     return static_cast<int>(1 << 0);
 }
 
-bool default_gpu_is_mali(EmuEnvState *emuenv) {
+bool default_gpu_is_adreno(EmuEnvState *emuenv) {
     std::string gpu_name;
     if (emuenv && emuenv->renderer && emuenv->backend_renderer == renderer::Backend::Vulkan) {
         gpu_name = std::string(emuenv->renderer->get_gpu_name());
@@ -618,7 +630,7 @@ bool default_gpu_is_mali(EmuEnvState *emuenv) {
     std::transform(gpu_name.begin(), gpu_name.end(), gpu_name.begin(), [](unsigned char ch) {
         return static_cast<char>(std::tolower(ch));
     });
-    return gpu_name.find("mali") != std::string::npos;
+    return gpu_name.find("adreno") != std::string::npos;
 }
 
 } // namespace
@@ -841,7 +853,13 @@ Java_org_vita3k_emulator_NativeLib_getCustomDriverSupportInfo(JNIEnv *env, jclas
 
 JNIEXPORT jboolean JNICALL
 Java_org_vita3k_emulator_NativeLib_shouldShowCustomDriverOptions(JNIEnv *, jclass) {
-    return default_gpu_is_mali(get_emuenv()) ? JNI_FALSE : JNI_TRUE;
+    // adrenotools swaps in any Vulkan driver (Turnip on Adreno, PanVK on Mali) so every GPU gets the driver manager
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_vita3k_emulator_NativeLib_shouldShowTurboModeOption(JNIEnv *, jclass) {
+    return default_gpu_is_adreno(get_emuenv()) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jobjectArray JNICALL

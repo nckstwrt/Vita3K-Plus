@@ -20,40 +20,85 @@
 #include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #include <renderer/vulkan/state.h>
+#include <vulkan/vulkan_format_traits.hpp>
 
+#include <cpu/functions.h>
 #include <gxm/functions.h>
 #include <renderer/functions.h>
 
 #include <util/log.h>
 #include <util/overloaded.h>
 
+#include <algorithm>
+#include <cmath>
+
 namespace renderer::vulkan {
 
-void VKContext::wait_thread_function(const MemState &mem) {
+static constexpr bool restart_macroblock_pass_only_before_reads = true;
+static constexpr bool slow_path_ignores_macroblock_moves = true;
+static constexpr bool skip_read_restart_when_reads_use_copies = true;
+
+void VKState::start_gpu_request_wait_thread(const MemState &mem) {
+    if (!gpu_request_wait_thread.joinable())
+        gpu_request_wait_thread = std::thread(&VKState::wait_thread_function, this, std::cref(mem));
+}
+
+void VKState::stop_gpu_request_wait_thread() {
+    request_queue.abort();
+    if (gpu_request_wait_thread.joinable())
+        gpu_request_wait_thread.join();
+}
+
+void VKState::wait_thread_function(const MemState &mem) {
+    VKState &state = *this;
     // try to wait for multiple fences at the same time if possible
     std::vector<vk::Fence> fences;
 
+    uint64_t stat_fence_us = 0, stat_post_us = 0;
+    uint32_t stat_notifs = 0, stat_posts = 0, stat_frames = 0, stat_buffer_syncs = 0;
+    auto stat_last = std::chrono::steady_clock::now();
+    auto elapsed_us = [](std::chrono::steady_clock::time_point t0) {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+    };
+
+    uint64_t pending_max_serial = 0;
+
+    bool device_lost = false;
     auto wait_for_fences = [&]() {
+        const auto t0 = std::chrono::steady_clock::now();
         while (!fences.empty()) {
+            if (device_lost) {
+                fences.clear();
+                break;
+            }
             // timeout so we can check for shutdown
-            auto result = state.device.waitForFences(fences, VK_TRUE, 100'000'000ULL);
+            vk::Result result;
+            try {
+                result = state.device.waitForFences(fences, VK_TRUE, 100'000'000ULL);
+            } catch (const vk::SystemError &error) {
+                LOG_CRITICAL("Vulkan device lost while waiting for GPU work: {}", error.what());
+                device_lost = true;
+                continue;
+            }
             if (result == vk::Result::eSuccess) {
                 // don't reset them
                 fences.clear();
-                return;
+                state.completed_serial.store(pending_max_serial, std::memory_order_release); // seq-248
+                break;
             }
             if (result == vk::Result::eTimeout) {
                 if (state.request_queue.is_aborted()) {
                     fences.clear();
-                    return;
+                    break;
                 }
                 continue;
             }
             LOG_ERROR("Could not wait for fences.");
             assert(false);
             fences.clear();
-            return;
+            break;
         }
+        stat_fence_us += elapsed_us(t0);
     };
 
     while (true) {
@@ -61,15 +106,20 @@ void VKContext::wait_thread_function(const MemState &mem) {
 
         if (!wait_request)
             break;
+        state.wait_last_kind.store(static_cast<int>(wait_request->index()), std::memory_order_relaxed); // seq-249
+        state.wait_last_epoch_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
 
         std::visit(overloaded{
                        [&](FenceWaitRequest &request) {
                            fences.push_back(request.fence);
+                           pending_max_serial = std::max(pending_max_serial, request.serial); // seq-248
                        },
                        [&](NotificationRequest &request) {
                            if (request.notifications[0].address || request.notifications[1].address) {
+                               stat_notifs++;
                                wait_for_fences();
 
+                               const std::shared_lock<std::shared_mutex> transition_lock(mem.external_transition_mutex);
                                // same as in handle_sync_surface_data
                                std::unique_lock<std::mutex> lock(state.notification_mutex);
 
@@ -81,20 +131,24 @@ void VKContext::wait_thread_function(const MemState &mem) {
                                // unlocking before a notify should be faster
                                lock.unlock();
                                state.notification_ready.notify_all();
+                               renderer::note_gpu_event();
                            }
                        },
                        [&](FrameDoneRequest &request) {
+                           stat_frames++;
                            wait_for_fences();
 
                            // don't reset them, the reset will be done in the new_frame function
                            // and these fences can still be waited for during texture uploading
-                           std::unique_lock<std::mutex> lock(new_frame_mutex);
-                           last_frame_waited = request.frame_timestamp;
+                           std::unique_lock<std::mutex> lock(request.context->new_frame_mutex);
+                           request.context->last_frame_waited = request.frame_timestamp;
                            lock.unlock();
-                           new_frame_condv.notify_one();
+                           request.context->new_frame_condv.notify_one();
                        },
                        [&](BufferSyncRequest &request) {
+                           stat_buffer_syncs++;
                            wait_for_fences();
+                           const std::shared_lock<std::shared_mutex> transition_lock(mem.external_transition_mutex);
                            auto mem_it = state.mapped_memories.lower_bound(request.location);
                            if (mem_it == state.mapped_memories.end() || mem_it->first + mem_it->second.size < request.location + request.size) {
                                LOG_ERROR("Buffer Sync request for {}-{} is not fully mapped", log_hex(request.location), log_hex(request.location + request.size));
@@ -102,29 +156,70 @@ void VKContext::wait_thread_function(const MemState &mem) {
                            }
                            uint8_t *src = reinterpret_cast<uint8_t *>(std::get<vkutil::Buffer>(mem_it->second.buffer_impl).mapped_data);
                            src += request.location - mem_it->first;
-                           memcpy(Ptr<void>(request.location).get(mem), src, request.size);
+                           renderer::vulkan::surface_sync_internal_write = true;
+                           if (request.row_stride != 0) {
+                               uint8_t *dst = reinterpret_cast<uint8_t *>(Ptr<void>(request.location).get(mem));
+                               for (uint32_t row = 0; row < request.row_count; row++) {
+                                   memcpy(dst, src, request.row_bytes);
+                                   src += request.row_stride;
+                                   dst += request.row_stride;
+                               }
+                           } else {
+                               memcpy(Ptr<void>(request.location).get(mem), src, request.size);
+                           }
+                           renderer::vulkan::surface_sync_internal_write = false;
                        },
                        [&](PostSurfaceSyncRequest &request) {
+                           const auto post_t0 = std::chrono::steady_clock::now();
                            wait_for_fences();
-
-                           state.surface_cache.perform_post_surface_sync(mem, request.cache_info);
+                           const std::shared_lock<std::shared_mutex> transition_lock(mem.external_transition_mutex);
+                           renderer::vulkan::surface_sync_internal_write = true;
+                           state.surface_cache.perform_post_surface_sync(mem, request);
+                           renderer::vulkan::surface_sync_internal_write = false;
+                           stat_post_us += elapsed_us(post_t0);
                        },
                        [&](SyncSignalRequest &request) {
                            wait_for_fences();
 
+                           const std::shared_lock<std::shared_mutex> transition_lock(mem.external_transition_mutex);
                            renderer::subject_done(request.sync, request.timestamp);
                        },
                        [&](CallbackRequest &request) {
+                           if (request.wait_for_gpu)
+                               wait_for_fences();
                            if (request.callback) {
                                (*request.callback)();
                                delete request.callback;
                            }
                        } },
             *wait_request);
+        state.wait_fences_pending.store(static_cast<uint32_t>(fences.size()), std::memory_order_relaxed); // seq-249
     }
 }
 
 void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const FeatureState &features) {
+    context.macrotile_replay.active = false;
+    context.state.surface_cache.resolve_ds_scene_end(context.scene_wrote_depth);
+    context.scene_wrote_depth = false;
+    context.scene_has_drawn = false;
+    context.scene_macroblock_flushed = false;
+
+    context.rendered_rect_x0 = INT32_MAX;
+    context.rendered_rect_y0 = INT32_MAX;
+    context.rendered_rect_x1 = 0;
+    context.rendered_rect_y1 = 0;
+    context.draw_rect_x0 = INT32_MAX;
+    context.draw_rect_y0 = INT32_MAX;
+    context.draw_rect_x1 = 0;
+    context.draw_rect_y1 = 0;
+
+    context.half_pixel_fill_cols = 0;
+    context.half_pixel_fill_rows = 0;
+    context.half_pixel_col_y0 = INT32_MAX;
+    context.half_pixel_col_y1 = 0;
+    context.half_pixel_row_x0 = INT32_MAX;
+    context.half_pixel_row_x1 = 0;
+
     context.render_target = rt;
     context.scene_timestamp++;
     context.state.texture_cache.current_scene_timestamp = context.scene_timestamp;
@@ -133,7 +228,7 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     // set these values for the pipeline cache
     context.record.color_base_format = gxm::get_base_format(color_surface_fin->colorFormat);
     context.record.is_gamma_corrected = static_cast<bool>(color_surface_fin->gamma);
-    vk::Format vk_format = color::translate_format(context.record.color_base_format);
+    vk::Format vk_format = color::translate_surface_format(context.record.color_base_format);
 
     if (color_surface_fin->gamma && vk_format == vk::Format::eR8G8B8A8Unorm) {
         vk_format = vk::Format::eR8G8B8A8Srgb;
@@ -151,16 +246,75 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     }
     context.current_color_format = vk_format;
 
+    rt->width = rt->base_width;
+    rt->height = rt->base_height;
+    bool msaa_expanded = false;
     if (rt->multisample_mode && !context.record.color_surface.downscale) {
         // using MSAA without downscaling, emulate this as best as we can by multiplying the width and height of the render target by 2
         rt->width *= 2;
         rt->height *= 2;
+        msaa_expanded = true;
+    }
+
+    constexpr bool apply_color_surface_downscale = true;
+    context.surface_downscale = 1.0f;
+    if (apply_color_surface_downscale && color_surface_fin != nullptr
+        && context.record.color_surface.downscale && !msaa_expanded
+        && color_surface_fin->width > 0 && color_surface_fin->height > 0) {
+        const float res_multiplier = context.state.res_multiplier;
+        const uint32_t color_width_scaled = static_cast<uint32_t>(color_surface_fin->width * res_multiplier);
+        const uint32_t color_height_scaled = static_cast<uint32_t>(color_surface_fin->height * res_multiplier);
+        if (color_width_scaled > 0 && color_height_scaled > 0
+            && rt->base_width >= color_width_scaled * 2
+            && rt->base_height >= color_height_scaled * 2) {
+            context.surface_downscale = 0.5f;
+            rt->width /= 2;
+            rt->height /= 2;
+            LOG_INFO_ONCE("Colour surface downscale: rendering a {}x{} target at the surface's {}x{} scale "
+                          "(guest {}x{}, res_multiplier {})",
+                rt->base_width, rt->base_height, color_width_scaled, color_height_scaled,
+                color_surface_fin->width, color_surface_fin->height, res_multiplier);
+        }
+    }
+
+    constexpr bool log_gxm_scene_state = false; // ~600 lines/sec - only for guest-state investigations
+    context.gxmscene_viewport_logged = false;
+    if constexpr (log_gxm_scene_state) {
+        const SceGxmColorSurface &cs = context.record.color_surface;
+        const SceGxmDepthStencilSurface &ds = context.record.depth_stencil_surface;
+        LOG_INFO("[GXMSCENE] rt base={}x{} msaa={} -> extent={}x{} expanded={} | color addr=0x{:08X} "
+                 "{}x{} stride={} downscale={} gamma={} disabled={} fmt=0x{:08X} type={} | "
+                 "ds depth=0x{:08X} stencil=0x{:08X} force_load={} force_store={} | res_mult={}",
+            rt->base_width, rt->base_height, static_cast<int>(rt->multisample_mode),
+            rt->width, rt->height, msaa_expanded,
+            cs.data.address(), cs.width, cs.height, cs.strideInPixels,
+            static_cast<uint32_t>(cs.downscale), static_cast<uint32_t>(cs.gamma),
+            static_cast<uint32_t>(cs.disabled), static_cast<uint32_t>(cs.colorFormat),
+            static_cast<int>(cs.surfaceType),
+            ds.depth_data.address(), ds.stencil_data.address(),
+            ds.force_load, ds.force_store, context.state.res_multiplier);
+    }
+
+    const SceGxmDepthStencilSurface scene_ex_load_surface = context.record.depth_stencil_surface;
+    bool scene_ex_loads_other_surface = false;
+    if (context.record.has_depth_stencil_store_surface && context.record.depth_stencil_store_surface.force_store) {
+        const bool has_load = scene_ex_load_surface.depth_data || scene_ex_load_surface.stencil_data;
+        SceGxmDepthStencilSurface combined = context.record.depth_stencil_store_surface;
+        combined.force_load = has_load && scene_ex_load_surface.force_load;
+        if (has_load) {
+            combined.background_depth = scene_ex_load_surface.background_depth;
+            combined.stencil = scene_ex_load_surface.stencil;
+            combined.mask = scene_ex_load_surface.mask;
+        }
+        context.record.depth_stencil_surface = combined;
+        scene_ex_loads_other_surface = combined.force_load;
     }
 
     SceGxmDepthStencilSurface *ds_surface_fin = &context.record.depth_stencil_surface;
-    // if the depth-stencil buffer is not backed by memory or we don't read nor write it to memory, use the transient attachment instead
-    if ((!ds_surface_fin->depth_data && !ds_surface_fin->stencil_data)
-        || (!ds_surface_fin->force_load && !ds_surface_fin->force_store)) {
+    // if the depth-stencil buffer is not backed by memory, use the transient attachment instead.
+    // Was the Android build that added the changes:
+    // || (!ds_surface_fin->force_load && !ds_surface_fin->force_store)) {
+    if (!ds_surface_fin->depth_data && !ds_surface_fin->stencil_data) {
         ds_surface_fin = nullptr;
     }
 
@@ -176,18 +330,41 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
         force_load = false;
         force_store = false;
     }
-    if (context.state.features.support_shader_interlock)
-        // we must always store the depth stencil
-        force_store = true;
-    context.current_render_pass = context.state.pipeline_cache.retrieve_render_pass(vk_format, force_load, force_store, color_surface_fin == nullptr);
+    // GXM force_store controls write-back to the depth surface memory, not whether the buffer keeps its contents
+    force_store = true;
+
+    bool depth_load = force_load;
+    bool stencil_load = force_load;
+    if (ds_surface_fin != nullptr) {
+        constexpr bool use_ds_depth_validity = true;
+        const bool game_stores = context.record.depth_stencil_surface.force_store;
+        const bool depth_content_valid = state.surface_cache.begin_ds_scene_depth_check(*ds_surface_fin, game_stores, context.record.color_surface.data.address());
+        if (use_ds_depth_validity && game_stores && !depth_content_valid && !scene_ex_loads_other_surface)
+            depth_load = false;
+    }
+    const bool color_has_raw = context.record.color_base_format == SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16;
+    context.current_render_pass = context.state.pipeline_cache.retrieve_render_pass(vk_format, depth_load, stencil_load, force_store, color_surface_fin == nullptr, false, color_has_raw);
     if (context.state.features.support_shader_interlock)
         // also retrieve / create the shader interlock pass
-        context.current_shader_interlock_pass = context.state.pipeline_cache.retrieve_render_pass(vk_format, true, true, color_surface_fin == nullptr, true);
+        context.current_shader_interlock_pass = context.state.pipeline_cache.retrieve_render_pass(vk_format, true, true, true, color_surface_fin == nullptr, true);
 
-    Framebuffer &framebuffer = state.surface_cache.retrieve_framebuffer_handle(mem, color_surface_fin, ds_surface_fin, context.current_render_pass, context.current_shader_interlock_pass, context.current_color_view, context.current_ds_view);
+    Framebuffer &framebuffer = state.surface_cache.retrieve_framebuffer_handle(mem, color_surface_fin, ds_surface_fin, context.current_render_pass, context.current_shader_interlock_pass, context.current_color_view, context.current_ds_view, context.current_color_storage_view);
     context.current_framebuffer = framebuffer.standard;
     context.current_shader_interlock_framebuffer = framebuffer.shader_interlock;
     context.current_color_base_image = framebuffer.base_image;
+    context.current_fb_width = framebuffer.width;
+    context.current_fb_height = framebuffer.height;
+    context.current_color_raw_view = framebuffer.raw_image ? framebuffer.raw_image->view : state.default_raw_image.view;
+    context.current_color_raw_image = framebuffer.raw_image;
+    context.current_ds_image = framebuffer.ds_image;
+
+    if (scene_ex_loads_other_surface && framebuffer.ds_image)
+        state.surface_cache.load_depth_stencil_from_surface(scene_ex_load_surface, framebuffer.ds_image);
+
+    // the GPU loads a force-loaded depth/stencil from memory
+    constexpr bool load_shader_written_stencil = true;
+    if (load_shader_written_stencil && ds_surface_fin != nullptr && stencil_load)
+        state.surface_cache.load_shader_written_stencil(scene_ex_loads_other_surface ? scene_ex_load_surface : *ds_surface_fin, framebuffer.ds_image);
 
     // make sure we are not keeping any texture from the previous pass
     // (textures can be still bound even though they are not used)
@@ -199,6 +376,7 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     }
 
     context.is_first_scene_draw = true;
+    context.depth_mirror_stale = true;
     context.last_macroblock_x = ~0;
     context.last_macroblock_y = ~0;
     context.ignore_macroblock = false;
@@ -250,6 +428,7 @@ void VKContext::start_recording(bool first_in_scene) {
         render_target->fence_idx = (render_target->fence_idx + 1) % render_target->fences.size();
     }
 
+    recording_serial++;
     render_cmd = render_target->cmd_buffers[state.current_frame_idx][render_target->cmd_buffer_idx];
     prerender_cmd = render_target->pre_cmd_buffers[state.current_frame_idx][render_target->cmd_buffer_idx];
     render_target->cmd_buffer_idx++;
@@ -267,6 +446,7 @@ void VKContext::start_recording(bool first_in_scene) {
     render_cmd.setScissor(0, scissor);
     sync_depth_bias(*this);
     sync_point_line_width(*this, true);
+    stencil_compare_mask_zeroed = false;
     sync_stencil_func(*this, false);
     if (record.two_sided == SCE_GXM_TWO_SIDED_ENABLED) {
         sync_stencil_func(*this, true);
@@ -281,16 +461,24 @@ static vk::DescriptorSet retrieve_color_descriptor(VKState &state, FrameDescript
         return frame_descriptor.sets[frame_descriptor.descriptors_idx++];
 
     // we have no more frame descriptor available, create a bunch of new one for this specific layout
-    // the type depends on the way we read it
-    vk::DescriptorPoolSize pool_size{
-        .type = state.features.support_shader_interlock ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eInputAttachment,
-        .descriptorCount = DESCRIPTOR_PACK_SIZE * MAX_FRAMES_RENDERING
-    };
+    // the type depends on the way we read it; each set holds the color attachment (binding 0)
+    const uint32_t attachment_images_per_set = state.features.preserve_f16_nan_as_u16 ? 2 : 1;
+    uint32_t storage_images_per_set = state.features.support_shader_interlock ? attachment_images_per_set : 0;
+    if (state.features.use_mask_bit)
+        storage_images_per_set++;
+
+    std::vector<vk::DescriptorPoolSize> pool_sizes;
+    if (!state.features.support_shader_interlock)
+        pool_sizes.push_back({ vk::DescriptorType::eInputAttachment, attachment_images_per_set * DESCRIPTOR_PACK_SIZE * MAX_FRAMES_RENDERING });
+    if (storage_images_per_set > 0)
+        pool_sizes.push_back({ vk::DescriptorType::eStorageImage, storage_images_per_set * DESCRIPTOR_PACK_SIZE * MAX_FRAMES_RENDERING });
+    if (state.features.support_shader_interlock)
+        pool_sizes.push_back({ vk::DescriptorType::eStorageBuffer, DESCRIPTOR_PACK_SIZE * MAX_FRAMES_RENDERING });
 
     vk::DescriptorPoolCreateInfo descriptor_pool_info{
         .maxSets = DESCRIPTOR_PACK_SIZE * MAX_FRAMES_RENDERING
     };
-    descriptor_pool_info.setPoolSizes(pool_size);
+    descriptor_pool_info.setPoolSizes(pool_sizes);
 
     vk::DescriptorPool descriptor_pool = state.device.createDescriptorPool(descriptor_pool_info);
     state.frame_descriptor_pools.push_back(descriptor_pool);
@@ -325,6 +513,9 @@ void VKContext::start_render_pass(bool create_descriptor_set) {
     if (!is_recording)
         start_recording();
 
+    if (state.features.support_shader_interlock && !depth_mirror.buffer)
+        resize_depth_mirror(64);
+
     curr_renderpass_info = vk::RenderPassBeginInfo{
         .renderPass = current_render_pass,
         .framebuffer = current_framebuffer
@@ -345,12 +536,29 @@ void VKContext::start_render_pass(bool create_descriptor_set) {
         };
     }
 
-    // only the depth-stencil attachment may be clear if not force loaded
-    std::array<vk::ClearValue, 2> curr_clear_values{};
-    curr_clear_values[1].depthStencil = vk::ClearDepthStencilValue{
+    if (current_fb_width != 0) {
+        const uint32_t max_w = current_fb_width - std::min<uint32_t>(current_fb_width, static_cast<uint32_t>(curr_renderpass_info.renderArea.offset.x));
+        const uint32_t max_h = current_fb_height - std::min<uint32_t>(current_fb_height, static_cast<uint32_t>(curr_renderpass_info.renderArea.offset.y));
+        curr_renderpass_info.renderArea.extent.width = std::min(curr_renderpass_info.renderArea.extent.width, max_w);
+        curr_renderpass_info.renderArea.extent.height = std::min(curr_renderpass_info.renderArea.extent.height, max_h);
+    }
+
+    if (render_target->has_macroblock_sync) {
+        const auto &area = curr_renderpass_info.renderArea;
+        rendered_rect_x0 = std::min(rendered_rect_x0, area.offset.x);
+        rendered_rect_y0 = std::min(rendered_rect_y0, area.offset.y);
+        rendered_rect_x1 = std::max(rendered_rect_x1, area.offset.x + static_cast<int32_t>(area.extent.width));
+        rendered_rect_y1 = std::max(rendered_rect_y1, area.offset.y + static_cast<int32_t>(area.extent.height));
+    }
+
+    // only the depth-stencil attachment may be clear if not force loaded. It can sit at attachment index 1 or 2 (raw u16 attachment present) so provide the value at both
+    std::array<vk::ClearValue, 3> curr_clear_values{};
+    const vk::ClearDepthStencilValue ds_clear{
         .depth = record.depth_stencil_surface.background_depth,
         .stencil = record.depth_stencil_surface.stencil
     };
+    curr_clear_values[1].depthStencil = ds_clear;
+    curr_clear_values[2].depthStencil = ds_clear;
     curr_renderpass_info.setClearValues(curr_clear_values);
     render_cmd.beginRenderPass(curr_renderpass_info, vk::SubpassContents::eInline);
 
@@ -367,15 +575,19 @@ void VKContext::start_render_pass(bool create_descriptor_set) {
 
     // update the rendertarget descriptor set
     rendertarget_set = retrieve_color_descriptor(state, state.frame().color_descriptor);
+    write_rendertarget_set();
+}
 
+void VKContext::write_rendertarget_set() {
     // update descriptor set for the whole scene with the color attachment
+    const vk::DescriptorType input_type = state.features.support_shader_interlock ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eInputAttachment;
+
+    // a storage image may not be sRGB and the shader converts for itself, but an input attachment wants the real format
     vk::DescriptorImageInfo descr_color_info{
         .sampler = nullptr,
-        .imageView = current_color_view,
+        .imageView = (input_type == vk::DescriptorType::eStorageImage && current_color_storage_view) ? current_color_storage_view : current_color_view,
         .imageLayout = vk::ImageLayout::eGeneral,
     };
-
-    const vk::DescriptorType input_type = state.features.support_shader_interlock ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eInputAttachment;
     vk::WriteDescriptorSet write_descr{
         .dstSet = rendertarget_set,
         .dstBinding = 0,
@@ -383,7 +595,41 @@ void VKContext::start_render_pass(bool create_descriptor_set) {
         .descriptorType = input_type,
     };
     write_descr.setImageInfo(descr_color_info);
-    state.device.updateDescriptorSets(write_descr, {});
+
+    if (state.features.preserve_f16_nan_as_u16) {
+        vk::DescriptorImageInfo descr_raw_info{
+            .sampler = nullptr,
+            .imageView = current_color_raw_view ? current_color_raw_view : state.default_raw_image.view,
+            .imageLayout = vk::ImageLayout::eGeneral,
+        };
+        vk::WriteDescriptorSet write_raw_descr{
+            .dstSet = rendertarget_set,
+            .dstBinding = 2,
+            .dstArrayElement = 0,
+            .descriptorType = input_type,
+        };
+        write_raw_descr.setImageInfo(descr_raw_info);
+        std::array<vk::WriteDescriptorSet, 2> writes = { write_descr, write_raw_descr };
+        state.device.updateDescriptorSets(writes, {});
+    } else {
+        state.device.updateDescriptorSets(write_descr, {});
+    }
+
+    if (state.features.support_shader_interlock) {
+        const vk::DescriptorBufferInfo descr_mirror_info{
+            .buffer = depth_mirror.buffer,
+            .offset = 0,
+            .range = VK_WHOLE_SIZE
+        };
+        vk::WriteDescriptorSet write_mirror_descr{
+            .dstSet = rendertarget_set,
+            .dstBinding = 3,
+            .dstArrayElement = 0,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+        };
+        write_mirror_descr.setBufferInfo(descr_mirror_info);
+        state.device.updateDescriptorSets(write_mirror_descr, {});
+    }
 }
 
 void VKContext::stop_render_pass() {
@@ -401,6 +647,102 @@ void VKContext::stop_render_pass() {
     render_cmd.endRenderPass();
 
     in_renderpass = false;
+
+    if (vertex_store_draws > 0) {
+        const vk::MemoryBarrier barrier{
+            .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+            .dstAccessMask = vk::AccessFlagBits::eVertexAttributeRead | vk::AccessFlagBits::eIndexRead | vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eShaderRead
+        };
+        render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eVertexInput | vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader, {}, barrier, {}, {});
+        vertex_store_draws = 0;
+    }
+
+    fill_half_pixel_strips();
+}
+
+void VKContext::resize_depth_mirror(const vk::DeviceSize size) {
+    if (depth_mirror.buffer)
+        state.frame().destroy_queue.add_buffer(depth_mirror);
+    depth_mirror = vkutil::Buffer(size);
+    depth_mirror.init_buffer(vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst);
+
+    render_cmd.fillBuffer(depth_mirror.buffer, 0, VK_WHOLE_SIZE, 0);
+    const vk::BufferMemoryBarrier barrier{
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = depth_mirror.buffer,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE
+    };
+    render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eTransfer, {}, {}, barrier, {});
+}
+
+void VKContext::refresh_depth_mirror() {
+    vkutil::Image *const depth = current_ds_image;
+    const uint32_t width = current_fb_width;
+    const uint32_t height = current_fb_height;
+    const bool usable = depth && depth->format == vk::Format::eD32SfloatS8Uint && width > 0 && height > 0;
+    const vk::DeviceSize needed = 16 + static_cast<vk::DeviceSize>(width) * height * 4;
+    if (usable && depth_mirror.size < needed) {
+        resize_depth_mirror(needed);
+        rendertarget_set = retrieve_color_descriptor(state, state.frame().color_descriptor);
+        write_rendertarget_set();
+    }
+
+    depth_mirror_stale = false;
+    vk::BufferMemoryBarrier mirror_barrier{
+        .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = depth_mirror.buffer,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE
+    };
+    if (!usable) {
+        render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eTransfer, {}, {}, mirror_barrier, {});
+        render_cmd.fillBuffer(depth_mirror.buffer, 0, 8, 0);
+        mirror_barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        mirror_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+        render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader, {}, {}, mirror_barrier, {});
+        return;
+    }
+
+    vk::ImageMemoryBarrier depth_barrier{
+        .srcAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+        .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+        .oldLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+        .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = depth->image,
+        .subresourceRange = vkutil::ds_subresource_range
+    };
+    render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests | vk::PipelineStageFlagBits::eFragmentShader,
+        vk::PipelineStageFlagBits::eTransfer, {}, {}, mirror_barrier, depth_barrier);
+
+    const vk::BufferImageCopy region{
+        .bufferOffset = 16,
+        .bufferRowLength = 0,
+        .bufferImageHeight = 0,
+        .imageSubresource = { vk::ImageAspectFlagBits::eDepth, 0, 0, 1 },
+        .imageOffset = { 0, 0, 0 },
+        .imageExtent = { width, height, 1 }
+    };
+    render_cmd.copyImageToBuffer(depth->image, vk::ImageLayout::eTransferSrcOptimal, depth_mirror.buffer, region);
+    const std::array<uint32_t, 2> header = { width, height };
+    render_cmd.updateBuffer(depth_mirror.buffer, 0, sizeof(header), header.data());
+
+    depth_barrier.srcAccessMask = vk::AccessFlags();
+    depth_barrier.dstAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentRead | vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+    depth_barrier.oldLayout = vk::ImageLayout::eTransferSrcOptimal;
+    depth_barrier.newLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+    mirror_barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    mirror_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+    render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests | vk::PipelineStageFlagBits::eFragmentShader, {}, {}, mirror_barrier, depth_barrier);
 }
 
 void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit) {
@@ -448,6 +790,8 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
         current_visibility_buffer->queries_used.assign(current_visibility_buffer->size, false);
     }
 
+    // remember which part of the colour surface this scene's draws could have touched (for write-back bounds)
+    state.surface_cache.note_scene_draw_rect(draw_rect_x0, draw_rect_y0, draw_rect_x1, draw_rect_y1);
     ColorSurfaceCacheInfo *surface_info = nullptr;
     if (state.features.enable_memory_mapping && !state.disable_surface_sync && submit)
         surface_info = state.surface_cache.perform_surface_sync();
@@ -466,12 +810,6 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     if (!submit)
         return;
 
-    if (render_target->multisample_mode && !record.color_surface.downscale) {
-        // revert changes made in set_context
-        render_target->width /= 2;
-        render_target->height /= 2;
-    }
-
     vk::Fence fence = next_fence;
     next_fence = nullptr;
 
@@ -481,10 +819,18 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     state.general_queue.submit(submit_info, fence);
     cmdbuffers_to_submit.clear();
     state.frame().rendered_fences.push_back(fence);
+    state.submit_serial++; // seq-248
+
+    // the vertex ring data of this submission stays untouched until its fence has signalled
+    if (fence && vertex_stream_ring_buffer.handle() && (vertex_ring_marks.empty() || vertex_ring_marks.back().end != vertex_stream_ring_buffer.position()))
+        vertex_ring_marks.push_back({ vertex_stream_ring_buffer.position(), fence, frame_timestamp });
+    for (vkutil::Buffer &old_ring : vertex_ring_retired)
+        state.frame().destroy_queue.add_buffer(old_ring);
+    vertex_ring_retired.clear();
 
     if (state.features.enable_memory_mapping) {
         // send it to the wait queue
-        state.request_queue.push(FenceWaitRequest{ fence });
+        state.request_queue.push(FenceWaitRequest{ fence, state.submit_serial });
 
         if (state.mapping_method == MappingMethod::DoubleBuffer) {
             // sync all the visibility buffers
@@ -493,45 +839,273 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
             }
 
             // we must sync the two buffers
-            if (surface_info && surface_info->need_buffer_sync)
-                state.request_queue.push(BufferSyncRequest{ surface_info->data.address(), static_cast<uint32_t>(surface_info->total_bytes) });
+            if (surface_info && surface_info->need_buffer_sync) {
+                if (surface_info->partial_write_back) {
+                    // only the rows of the rect the GPU copied are fresh in the mirror the rest of it may be older than guest memory
+                    const uint32_t bpp = gxm::bits_per_pixel(surface_info->format) / 8;
+                    const uint32_t row_stride_bytes = surface_info->stride_bytes;
+                    const Address rect_start = surface_info->data.address() + static_cast<uint32_t>(surface_info->post_sync_y0) * row_stride_bytes + static_cast<uint32_t>(surface_info->post_sync_x0) * bpp;
+                    const uint32_t rect_row_bytes = surface_info->post_sync_width * bpp;
+                    const uint32_t rect_row_count = surface_info->post_sync_height;
+                    if (rect_row_count > 0 && rect_row_bytes > 0)
+                        state.request_queue.push(BufferSyncRequest{ rect_start, (rect_row_count - 1) * row_stride_bytes + rect_row_bytes, row_stride_bytes, rect_row_bytes, rect_row_count });
+                } else if (render_target->has_macroblock_sync && state.res_multiplier != 1.0f && rendered_rect_x1 > rendered_rect_x0 && rendered_rect_y1 > rendered_rect_y0) {
+                    const uint32_t bpp = gxm::bits_per_pixel(surface_info->format) / 8;
+                    const uint32_t row_stride_bytes = surface_info->stride_bytes;
+                    const int32_t nx0 = static_cast<int32_t>(rendered_rect_x0 / state.res_multiplier);
+                    const int32_t ny0 = static_cast<int32_t>(rendered_rect_y0 / state.res_multiplier);
+                    const int32_t nx1 = static_cast<int32_t>(rendered_rect_x1 / state.res_multiplier);
+                    const int32_t ny1 = static_cast<int32_t>(rendered_rect_y1 / state.res_multiplier);
+                    const Address rect_start = surface_info->data.address() + ny0 * row_stride_bytes + nx0 * bpp;
+                    const uint32_t rect_row_bytes = static_cast<uint32_t>(nx1 - nx0) * bpp;
+                    const uint32_t rect_row_count = static_cast<uint32_t>(ny1 - ny0);
+                    if (rect_row_count > 0 && rect_row_bytes > 0)
+                        state.request_queue.push(BufferSyncRequest{ rect_start, (rect_row_count - 1) * row_stride_bytes + rect_row_bytes, row_stride_bytes, rect_row_bytes, rect_row_count });
+                } else {
+                    state.request_queue.push(BufferSyncRequest{ surface_info->data.address(), static_cast<uint32_t>(surface_info->total_bytes) });
+                }
+            }
         }
 
-        if (surface_info && surface_info->need_post_surface_sync) {
-            state.request_queue.push(PostSurfaceSyncRequest{ surface_info });
+        // U2F10F10F10/SE5M9M9M9 guest write-back is throttled so run it after the notifications
+        const bool post_sync_after_notifications = surface_info && surface_info->need_post_surface_sync && (surface_info->format == SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10 || surface_info->format == SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9);
+
+        if (surface_info && surface_info->need_post_surface_sync && !post_sync_after_notifications) {
+            state.request_queue.push(PostSurfaceSyncRequest{ *surface_info });
         }
 
         if (notif1.address || notif2.address) {
-            // notifications last
             NotificationRequest request = {
                 .notifications = { notif1, notif2 },
             };
             state.request_queue.push(request);
         }
+
+        if (post_sync_after_notifications) {
+            state.request_queue.push(PostSurfaceSyncRequest{ *surface_info });
+        }
     }
 }
 
-void VKContext::check_for_macroblock_change(bool is_draw) {
-    if (!render_target->has_macroblock_sync)
+void VKContext::vertex_ring_make_room(const uint32_t size) {
+    vkutil::HostRingBuffer &ring = vertex_stream_ring_buffer;
+    if (ring.position_after(size) - vertex_ring_free <= ring.get_capacity())
         return;
 
+    // what the scene being recorded has put in the ring cannot be waited for
+    uint64_t unsubmitted_start = 0;
+    try {
+        while (!vertex_ring_marks.empty() && state.device.getFenceStatus(vertex_ring_marks.front().fence) == vk::Result::eSuccess) {
+            vertex_ring_free = vertex_ring_marks.front().end;
+            vertex_ring_marks.pop_front();
+        }
+
+        unsubmitted_start = vertex_ring_marks.empty() ? vertex_ring_free : vertex_ring_marks.back().end;
+        if (ring.position_after(size) - unsubmitted_start <= ring.get_capacity()) {
+            while (!vertex_ring_marks.empty() && ring.position_after(size) - vertex_ring_free > ring.get_capacity()) {
+                const VertexRingMark mark = vertex_ring_marks.front();
+                if (state.device.waitForFences(mark.fence, VK_TRUE, 5'000'000'000ULL) != vk::Result::eSuccess) {
+                    // better to risk overwriting a copy than to hang the renderer
+                    LOG_ERROR("The fence of frame {} did not signal within 5 s, the scenes in flight are no longer protected in the vertex ring", mark.frame);
+                    vertex_ring_marks.clear();
+                    vertex_ring_free = unsubmitted_start;
+                    return;
+                }
+                vertex_ring_free = mark.end;
+                vertex_ring_marks.pop_front();
+            }
+            return;
+        }
+    } catch (const vk::SystemError &error) {
+        LOG_ERROR("Could not wait for the GPU to free the vertex ring: {}", error.what());
+        vertex_ring_marks.clear();
+        vertex_ring_free = ring.position();
+        return;
+    }
+
+    // the scene being recorded needs more than the whole ring so it goes on in a larger one
+    constexpr uint64_t max_capacity = 512ull * 1024 * 1024;
+    const uint64_t needed = ring.position_after(size) - unsubmitted_start;
+    const uint64_t old_capacity = ring.get_capacity();
+    uint64_t new_capacity = old_capacity;
+    while (new_capacity < 2 * needed && new_capacity < max_capacity)
+        new_capacity *= 2;
+
+    vkutil::Buffer old_ring;
+    if (new_capacity == old_capacity || !ring.grow(new_capacity, old_ring)) {
+        LOG_ERROR("The scene being recorded needs {} B of the {} B vertex ring and it could not grow to {} B, its earlier copies can be overwritten", needed, old_capacity, new_capacity);
+        vertex_ring_marks.clear();
+        vertex_ring_free = ring.position();
+        return;
+    }
+
+    vertex_ring_retired.push_back(std::move(old_ring));
+    vertex_ring_marks.clear();
+    vertex_ring_free = 0;
+    LOG_WARN("The scene being recorded needs {} B of the {} B vertex ring, it goes on in a {} B ring", needed, old_capacity, new_capacity);
+}
+
+static bool is_raw_word_format(const SceGxmColorBaseFormat format) {
+    return format == SCE_GXM_COLOR_BASE_FORMAT_F32 || format == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
+}
+
+void VKContext::note_half_pixel_origin(const int32_t x0, const int32_t y0, const int32_t x1, const int32_t y1) {
+    const float scale = state.res_multiplier * surface_downscale;
+    if (std::abs(scale - 1.0f) < 1e-4f || !render_target || render_target->multisample_mode != SCE_GXM_MULTISAMPLE_NONE)
+        return;
+
+    const bool raw_words = is_raw_word_format(record.color_base_format);
+    const auto lines_to_fill = [&](const float edge, const int32_t scissor_start) -> uint32_t {
+        const float native_edge = edge / scale;
+        const float native_pixel = std::floor(native_edge + 1e-4f);
+        const float fraction = native_edge - native_pixel;
+        if (std::abs(fraction) < 1e-3f || native_pixel != 0.0f || fraction > 0.5f + 1e-3f || scissor_start > 0)
+            return 0;
+        const int32_t first = static_cast<int32_t>(std::floor(edge - 0.5f + 1e-4f)) + 1;
+        // up to 1.5x that line belongs to the next native pixel (fine for an image wrong for raw words)
+        if (first <= 0 || (raw_words && (static_cast<float>(first) + 0.5f) / scale >= 1.0f - 1e-4f))
+            return 0;
+        return static_cast<uint32_t>(first);
+    };
+
+    const uint32_t cols = lines_to_fill(std::min(viewport.x, viewport.x + viewport.width), scissor.offset.x);
+    const uint32_t rows = lines_to_fill(std::min(viewport.y, viewport.y + viewport.height), scissor.offset.y);
+    if (cols != 0 && static_cast<int32_t>(cols) < x1) {
+        half_pixel_fill_cols = std::max(half_pixel_fill_cols, cols);
+        half_pixel_col_y0 = std::min(half_pixel_col_y0, y0);
+        half_pixel_col_y1 = std::max(half_pixel_col_y1, y1);
+    }
+    if (rows != 0 && static_cast<int32_t>(rows) < y1) {
+        half_pixel_fill_rows = std::max(half_pixel_fill_rows, rows);
+        half_pixel_row_x0 = std::min(half_pixel_row_x0, x0);
+        half_pixel_row_x1 = std::max(half_pixel_row_x1, x1);
+    }
+}
+
+void VKContext::fill_half_pixel_strips() {
+    const uint32_t cols = half_pixel_fill_cols, rows = half_pixel_fill_rows;
+    int32_t col_y0 = half_pixel_col_y0, col_y1 = half_pixel_col_y1;
+    int32_t row_x0 = half_pixel_row_x0, row_x1 = half_pixel_row_x1;
+    half_pixel_fill_cols = 0;
+    half_pixel_fill_rows = 0;
+    half_pixel_col_y0 = INT32_MAX;
+    half_pixel_col_y1 = 0;
+    half_pixel_row_x0 = INT32_MAX;
+    half_pixel_row_x1 = 0;
+
+    vkutil::Image *const color = current_color_base_image;
+    if ((cols == 0 && rows == 0) || in_renderpass || !render_cmd || record.color_surface.data.address() == 0 || !color || !color->image)
+        return;
+
+    vkutil::Image *const raw = (current_color_raw_image && current_color_raw_image->image) ? current_color_raw_image : nullptr;
+    const std::array<vk::Image, 2> images = { color->image, raw ? raw->image : vk::Image() };
+    const uint32_t image_count = raw ? 2 : 1;
+    const int32_t width = static_cast<int32_t>(raw ? std::min(color->width, raw->width) : color->width);
+    const int32_t height = static_cast<int32_t>(raw ? std::min(color->height, raw->height) : color->height);
+
+    col_y0 = std::max(col_y0, 0);
+    col_y1 = std::min(col_y1, height);
+    const bool fill_cols = cols != 0 && static_cast<int32_t>(cols) < width && col_y1 > col_y0;
+    // the rows span the filled columns too so the corner is filled
+    row_x0 = fill_cols ? 0 : std::max(row_x0, 0);
+    row_x1 = std::min(row_x1, width);
+    const bool fill_rows = rows != 0 && static_cast<int32_t>(rows) < height && row_x1 > row_x0;
+    if (!fill_cols && !fill_rows)
+        return;
+
+    const auto barrier = [&](const vk::PipelineStageFlags src_stage, const vk::AccessFlags src_access, const vk::PipelineStageFlags dst_stage, const vk::AccessFlags dst_access) {
+        std::array<vk::ImageMemoryBarrier, 2> barriers;
+        for (uint32_t i = 0; i < image_count; i++)
+            barriers[i] = vk::ImageMemoryBarrier{
+                .srcAccessMask = src_access,
+                .dstAccessMask = dst_access,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = images[i],
+                .subresourceRange = vkutil::color_subresource_range
+            };
+        render_cmd.pipelineBarrier(src_stage, dst_stage, {}, {}, {}, vk::ArrayProxy<const vk::ImageMemoryBarrier>(image_count, barriers.data()));
+    };
+    const auto copy_lines = [&](const std::vector<vk::ImageCopy> &regions) {
+        for (uint32_t i = 0; i < image_count; i++)
+            render_cmd.copyImage(images[i], vk::ImageLayout::eGeneral, images[i], vk::ImageLayout::eGeneral, regions);
+    };
+
+    barrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
+        vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderWrite,
+        vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+
+    std::vector<vk::ImageCopy> regions;
+    if (fill_cols) {
+        for (uint32_t c = 0; c < cols; c++)
+            regions.push_back(vk::ImageCopy{
+                .srcSubresource = vkutil::color_subresource_layer,
+                .srcOffset = { static_cast<int32_t>(cols), col_y0, 0 },
+                .dstSubresource = vkutil::color_subresource_layer,
+                .dstOffset = { static_cast<int32_t>(c), col_y0, 0 },
+                .extent = { 1, static_cast<uint32_t>(col_y1 - col_y0), 1 } });
+        copy_lines(regions);
+    }
+    if (fill_rows) {
+        if (fill_cols)
+            barrier(vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+                vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+        regions.clear();
+        for (uint32_t r = 0; r < rows; r++)
+            regions.push_back(vk::ImageCopy{
+                .srcSubresource = vkutil::color_subresource_layer,
+                .srcOffset = { row_x0, static_cast<int32_t>(rows), 0 },
+                .dstSubresource = vkutil::color_subresource_layer,
+                .dstOffset = { row_x0, static_cast<int32_t>(r), 0 },
+                .extent = { static_cast<uint32_t>(row_x1 - row_x0), 1, 1 } });
+        copy_lines(regions);
+    }
+
+    barrier(vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+        vk::PipelineStageFlagBits::eAllCommands,
+        vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite
+            | vk::AccessFlagBits::eInputAttachmentRead | vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+}
+
+void VKContext::check_for_macroblock_change(bool is_draw, bool draw_reads_target) {
+    if (!render_target->has_macroblock_sync)
+        return;
+    if (macrotile_replay.active)
+        return;
+
+    bool entering_slow_path = false;
     if (!ignore_macroblock && (scissor.extent.width > render_target->macroblock_width || scissor.extent.height > render_target->macroblock_height)) {
         // flower does not specify a scissor adapted to the current macroblock
-        // so fallback to the slow path (one scene per draw, can't really do better)
+        // so fallback to the slow path (whole-target render passes, restarted before a draw that reads the target)
         // TODO: with the feedback loop extension we can do better
         ignore_macroblock = true;
+        entering_slow_path = true;
         // in this case we must load and store the depth stencil each time
-        current_render_pass = state.pipeline_cache.retrieve_render_pass(current_color_format, true, true, !record.color_surface.data);
+        current_render_pass = state.pipeline_cache.retrieve_render_pass(current_color_format, true, true, true, !record.color_surface.data, false, record.color_base_format == SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16);
     }
 
     // use the scissor to know in which macroblock we are
     uint16_t curr_macroblock_x = scissor.offset.x / render_target->macroblock_width;
     uint16_t curr_macroblock_y = scissor.offset.y / render_target->macroblock_height;
 
-    if ((ignore_macroblock && is_draw) || curr_macroblock_x != last_macroblock_x || curr_macroblock_y != last_macroblock_y) {
+    const bool macroblock_moved = curr_macroblock_x != last_macroblock_x || curr_macroblock_y != last_macroblock_y;
+    // a draw that does not read the render target can stay in the render pass
+    const bool restart_for_draw = ignore_macroblock && is_draw && (!restart_macroblock_pass_only_before_reads || draw_reads_target);
+    const bool restart_for_move = macroblock_moved && !(ignore_macroblock && slow_path_ignores_macroblock_moves);
+    if (macroblock_moved && !restart_for_move) {
+        last_macroblock_x = curr_macroblock_x;
+        last_macroblock_y = curr_macroblock_y;
+    }
+    // entering the slow path restarts an open pass: it was begun for one macroblock and its render area covers only that
+    if (restart_for_draw || restart_for_move || entering_slow_path) {
         // we changed the current macroblock, restart the renderpass
         last_macroblock_x = curr_macroblock_x;
         last_macroblock_y = curr_macroblock_y;
+
+        // the finished block's content is now visible to samples within this scene
+        scene_macroblock_flushed = true;
 
         if (in_renderpass) {
             if (state.features.use_texture_viewport) {
@@ -547,9 +1121,229 @@ void VKContext::check_for_macroblock_change(bool is_draw) {
     }
 }
 
+void VKContext::find_render_target_reads(bool &reads_color, bool &reads_depth) const {
+    reads_color = false;
+    reads_depth = false;
+    const uint32_t color_begin = record.color_surface.data.address();
+    const uint32_t color_end = color_begin
+        + static_cast<uint32_t>(record.color_surface.strideInPixels * record.color_surface.height * gxm::bits_per_pixel(record.color_base_format) / 8);
+    const uint32_t depth_begin = record.depth_stencil_surface.depth_data.address();
+    const uint32_t depth_end = depth_begin + record.color_surface.strideInPixels * record.color_surface.height * 4;
+    const auto check_units = [&](const uint32_t first, const uint32_t count) {
+        for (uint32_t unit = first; unit < first + count && unit < texture_unit_ranges.size(); unit++) {
+            const TextureUnitRange &range = texture_unit_ranges[unit];
+            if (range.begin == 0)
+                continue;
+            if (color_begin && range.begin < color_end && color_begin < range.end)
+                reads_color = true;
+            if (depth_begin && range.begin < depth_end && depth_begin < range.end)
+                reads_depth = true;
+        }
+    };
+    check_units(0, record.fragment_program_binding->fragment_program->texture_count);
+    check_units(SCE_GXM_MAX_TEXTURE_UNITS, record.vertex_program_binding->vertex_program->texture_count);
+}
+
+bool VKContext::read_needs_restart(const bool reads_color, const bool reads_depth) const {
+    return reads_depth || (reads_color && !(skip_read_restart_when_reads_use_copies && !state.features.use_texture_viewport));
+}
+
+int VKContext::macrotile_replay_check(uint16_t &grid_x, uint16_t &grid_y) const {
+    if (!render_target->macroblock_width || !render_target->macroblock_height)
+        return MACROTILE_FALLBACK_GRID;
+    if (render_target->multisample_mode != SCE_GXM_MULTISAMPLE_NONE)
+        return MACROTILE_FALLBACK_MSAA;
+    if (surface_downscale != 1.0f)
+        return MACROTILE_FALLBACK_DOWNSCALE;
+    if (current_query_idx != -1 || is_in_query)
+        return MACROTILE_FALLBACK_QUERY;
+    if (!record.color_surface.data || !current_color_base_image || !current_color_base_image->image)
+        return MACROTILE_FALLBACK_NO_COLOR;
+    grid_x = static_cast<uint16_t>((render_target->width + render_target->macroblock_width - 1) / render_target->macroblock_width);
+    grid_y = static_cast<uint16_t>((render_target->height + render_target->macroblock_height - 1) / render_target->macroblock_height);
+    if (grid_x * grid_y < 2 || grid_x > 4 || grid_y > 4)
+        return MACROTILE_FALLBACK_GRID;
+    return -1;
+}
+
+void VKContext::macrotile_replay_begin(const uint16_t grid_x, const uint16_t grid_y) {
+    MacrotileReplay &r = macrotile_replay;
+    r.active = true;
+    r.grid_x = grid_x;
+    r.grid_y = grid_y;
+    r.record = record;
+    r.hints = shader_hints;
+    r.viewport = viewport;
+    r.scissor = scissor;
+    r.vert_ublock = curr_vert_ublock;
+    r.frag_ublock = curr_frag_ublock;
+    std::copy(std::begin(vertex_textures), std::end(vertex_textures), r.vertex_textures.begin());
+    std::copy(std::begin(fragment_textures), std::end(fragment_textures), r.fragment_textures.begin());
+    r.texture_unit_ranges = texture_unit_ranges;
+    r.render_pass = current_render_pass;
+    r.vertex_uniform_storage_allocated = vertex_uniform_storage_allocated;
+    r.fragment_uniform_storage_allocated = fragment_uniform_storage_allocated;
+    scene_macroblock_flushed = true;
+
+    if (in_renderpass)
+        stop_render_pass();
+    const auto snapshot = [&](const vkutil::Image &source, vkutil::Image &copy) {
+        const bool recreate = !copy.image || copy.width != source.width || copy.height != source.height || copy.format != source.format;
+        if (recreate) {
+            if (copy.image)
+                state.frame().destroy_queue.add_image(copy);
+            copy = vkutil::Image(source.width, source.height, source.format);
+            const bool mutable_format = source.format == vk::Format::eR8G8B8A8Unorm || source.format == vk::Format::eR8G8B8A8Srgb || vk::blockSize(source.format) == 8;
+            copy.init_image(vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+                vkutil::default_comp_mapping, mutable_format ? vk::ImageCreateFlags(vk::ImageCreateFlagBits::eMutableFormat) : vk::ImageCreateFlags());
+        }
+        const std::array<vk::ImageMemoryBarrier, 2> before = {
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = source.image,
+                .subresourceRange = vkutil::color_subresource_range },
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = copy.image,
+                .subresourceRange = vkutil::color_subresource_range }
+        };
+        render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader,
+            vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, before);
+        const vk::ImageCopy region{
+            .srcSubresource = vkutil::color_subresource_layer,
+            .srcOffset = { 0, 0, 0 },
+            .dstSubresource = vkutil::color_subresource_layer,
+            .dstOffset = { 0, 0, 0 },
+            .extent = { copy.width, copy.height, 1 }
+        };
+        render_cmd.copyImage(source.image, vk::ImageLayout::eGeneral, copy.image, vk::ImageLayout::eTransferDstOptimal, region);
+        const vk::ImageMemoryBarrier after{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = copy.image,
+            .subresourceRange = vkutil::color_subresource_range
+        };
+        render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader,
+            {}, {}, {}, after);
+        copy.layout = vkutil::ImageLayout::ColorAttachmentReadWrite;
+        return recreate;
+    };
+    if (snapshot(*current_color_base_image, r.pre_scene) && r.pre_scene_alt_view)
+        state.frame().destroy_queue.add(r.pre_scene_alt_view);
+    r.pre_scene_valid = true;
+    r.pre_scene_raw_valid = current_color_raw_image && current_color_raw_image->image;
+    if (r.pre_scene_raw_valid)
+        snapshot(*current_color_raw_image, r.pre_scene_raw);
+}
+
+void VKContext::macrotile_replay_pass(const uint32_t pass) {
+    MacrotileReplay &r = macrotile_replay;
+    if (in_renderpass)
+        stop_render_pass();
+    r.pass_index = pass;
+    r.pass_x = static_cast<uint16_t>(pass / r.grid_y);
+    r.pass_y = static_cast<uint16_t>(pass % r.grid_y);
+    record = r.record;
+    shader_hints = r.hints;
+    viewport = r.viewport;
+    scissor = r.scissor;
+    curr_vert_ublock = r.vert_ublock;
+    curr_vert_ublock.changed = true;
+    curr_frag_ublock = r.frag_ublock;
+    curr_frag_ublock.changed = true;
+    std::copy(r.vertex_textures.begin(), r.vertex_textures.end(), std::begin(vertex_textures));
+    std::copy(r.fragment_textures.begin(), r.fragment_textures.end(), std::begin(fragment_textures));
+    texture_unit_ranges = r.texture_unit_ranges;
+    vertex_uniform_storage_allocated = r.vertex_uniform_storage_allocated;
+    fragment_uniform_storage_allocated = r.fragment_uniform_storage_allocated;
+    last_vert_texture_count = ~0;
+    last_frag_texture_count = ~0;
+    refresh_pipeline = true;
+    current_render_pass = r.render_pass;
+    is_first_scene_draw = true;
+    depth_mirror_stale = true;
+    last_macroblock_x = r.pass_x;
+    last_macroblock_y = r.pass_y;
+    ignore_macroblock = false;
+    state.surface_cache.reset_current_target_casts();
+
+    sync_clipping(*this);
+    render_cmd.setViewport(0, viewport);
+    sync_depth_bias(*this);
+    sync_point_line_width(*this, true);
+    stencil_compare_mask_zeroed = false;
+    sync_stencil_func(*this, false);
+    if (record.two_sided == SCE_GXM_TWO_SIDED_ENABLED)
+        sync_stencil_func(*this, true);
+}
+
+void VKContext::macrotile_replay_pass_end() {
+    if (in_renderpass)
+        stop_render_pass();
+    state.surface_cache.flush_all_pending_casts();
+}
+
+void VKContext::macrotile_replay_end() {
+    MacrotileReplay &r = macrotile_replay;
+    if (!r.active)
+        return;
+    macrotile_replay_pass_end();
+    r.active = false;
+}
+
+bool VKContext::macrotile_replay_reads_pre_scene(const uint32_t x, const uint32_t y, const uint32_t width, const uint32_t height) {
+    MacrotileReplay &r = macrotile_replay;
+    if (!r.active)
+        return false;
+    const uint32_t tile_w = render_target->macroblock_width;
+    const uint32_t tile_h = render_target->macroblock_height;
+    if (!r.pre_scene_valid || !tile_w || !tile_h || !width || !height)
+        return false;
+    const uint32_t last_x = r.grid_x - 1u;
+    const uint32_t last_y = r.grid_y - 1u;
+    const uint32_t first_tile = std::min(x / tile_w, last_x) * r.grid_y + std::min(y / tile_h, last_y);
+    const uint32_t last_tile = std::min((x + width - 1) / tile_w, last_x) * r.grid_y + std::min((y + height - 1) / tile_h, last_y);
+    if (last_tile < r.pass_index)
+        return false;
+    return first_tile >= r.pass_index;
+}
+
+vk::ImageView VKContext::macrotile_pre_scene_view(const vk::Format format, const vk::ComponentMapping &mapping) {
+    MacrotileReplay &r = macrotile_replay;
+    if (r.pre_scene_alt_view && r.pre_scene_alt_format == format && r.pre_scene_alt_mapping == mapping)
+        return r.pre_scene_alt_view;
+    if (r.pre_scene_alt_view)
+        state.frame().destroy_queue.add(r.pre_scene_alt_view);
+    const vk::ImageViewCreateInfo view_info{
+        .image = r.pre_scene.image,
+        .viewType = vk::ImageViewType::e2D,
+        .format = format,
+        .components = mapping,
+        .subresourceRange = vkutil::color_subresource_range
+    };
+    r.pre_scene_alt_view = state.device.createImageView(view_info);
+    r.pre_scene_alt_format = format;
+    r.pre_scene_alt_mapping = mapping;
+    return r.pre_scene_alt_view;
+}
+
 void new_frame(VKContext &context) {
     if (context.state.features.enable_memory_mapping) {
-        FrameDoneRequest request = { context.frame_timestamp };
+        FrameDoneRequest request = { context.frame_timestamp, &context };
         context.state.request_queue.push(request);
 
         context.state.surface_cache.clear_surfaces_changed();
@@ -584,6 +1378,12 @@ void new_frame(VKContext &context) {
             }
         }
 
+        // the frame waited for above is done with its part of the vertex ring and its fences are about to be reset
+        while (!context.vertex_ring_marks.empty() && context.vertex_ring_marks.front().frame + MAX_FRAMES_RENDERING <= context.frame_timestamp) {
+            context.vertex_ring_free = context.vertex_ring_marks.front().end;
+            context.vertex_ring_marks.pop_front();
+        }
+
         // reset the fences in both case (the wait thread does not do that as they can still be used)
         device.resetFences(frame.rendered_fences);
         frame.rendered_fences.clear();
@@ -606,6 +1406,7 @@ void new_frame(VKContext &context) {
     context.last_frag_texture_count = ~0;
 
     frame.frame_timestamp = context.frame_timestamp;
+    context.state.texture_cache.current_frame++;
 }
 
 void signal_sync_object(VKState &state, SceGxmSyncObject *sync_object, uint32_t timestamp) {

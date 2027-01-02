@@ -39,6 +39,7 @@
 #include <SDL3/SDL_main.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -77,7 +78,7 @@ bool handle_ime_keydown(EmuEnvState &emuenv, const SDL_KeyboardEvent &event) {
             finish_ime_dialog(emuenv);
         } else {
             std::lock_guard<std::mutex> lock(ime.mutex);
-            ime.event_id = SCE_IME_EVENT_PRESS_ENTER;
+            ime.push_event(SCE_IME_EVENT_PRESS_ENTER);
         }
         ime::notify_ime_state_changed();
         return true;
@@ -87,7 +88,7 @@ bool handle_ime_keydown(EmuEnvState &emuenv, const SDL_KeyboardEvent &event) {
             cancel_ime_dialog(emuenv);
         } else {
             std::lock_guard<std::mutex> lock(ime.mutex);
-            ime.event_id = SCE_IME_EVENT_PRESS_CLOSE;
+            ime.push_event(SCE_IME_EVENT_PRESS_CLOSE);
         }
         ime::notify_ime_state_changed();
         return true;
@@ -274,6 +275,24 @@ SDLMAIN_DECLSPEC int SDL_main(int argc, char *argv[]) {
         jni_env->DeleteLocalRef(activity);
     };
 
+    // SDL's own device rescan stalls after an SDL re-init (its deadline outlives SDL_Quit, its clock does not)
+    const auto poll_input_devices = []() {
+        JNIEnv *jni_env = reinterpret_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+        jobject activity = reinterpret_cast<jobject>(SDL_GetAndroidActivity());
+        if (!jni_env || !activity)
+            return;
+
+        jclass clazz = jni_env->GetObjectClass(activity);
+        jmethodID method_id = jni_env->GetMethodID(clazz, "pollControllerDevices", "()V");
+        if (method_id)
+            jni_env->CallVoidMethod(activity, method_id);
+        if (jni_env->ExceptionCheck())
+            jni_env->ExceptionClear();
+
+        jni_env->DeleteLocalRef(clazz);
+        jni_env->DeleteLocalRef(activity);
+    };
+
     const auto sync_current_game_id = [](const std::string &game_id) {
         JNIEnv *jni_env = reinterpret_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
         jobject activity = reinterpret_cast<jobject>(SDL_GetAndroidActivity());
@@ -329,7 +348,9 @@ SDLMAIN_DECLSPEC int SDL_main(int argc, char *argv[]) {
             break;
         }
 
+        poll_input_devices();
         refresh_controllers(emuenv->ctrl, *emuenv);
+        ctrl_log_joystick_census(*emuenv);
 
         {
             JNIEnv *jni_env = reinterpret_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
@@ -443,7 +464,14 @@ SDLMAIN_DECLSPEC int SDL_main(int argc, char *argv[]) {
         app::LaunchRuntimeMetrics runtime_metrics{};
 
         bool running = !pending_launch_request.has_value();
+        auto next_device_poll = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (running) {
+            const auto loop_now = std::chrono::steady_clock::now();
+            if (loop_now >= next_device_poll) {
+                next_device_poll = loop_now + std::chrono::seconds(3);
+                poll_input_devices();
+            }
+
             SDL_Event event;
             while (SDL_PollEvent(&event)) {
                 switch (event.type) {
@@ -467,15 +495,17 @@ SDLMAIN_DECLSPEC int SDL_main(int argc, char *argv[]) {
 
                 case SDL_EVENT_FINGER_DOWN:
                 case SDL_EVENT_FINGER_MOTION:
-                case SDL_EVENT_FINGER_UP: {
+                case SDL_EVENT_FINGER_UP:
+                case SDL_EVENT_FINGER_CANCELED: {
                     handle_touch_event(emuenv->touch, event.tfinger);
                     auto &mouse = emuenv->ctrl.overlay_mouse;
                     mouse.x.store(event.tfinger.x * 960.f, std::memory_order_relaxed);
                     mouse.y.store(event.tfinger.y * 544.f, std::memory_order_relaxed);
-                    mouse.pressed.store(event.type != SDL_EVENT_FINGER_UP, std::memory_order_relaxed);
+                    mouse.pressed.store(event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_MOTION, std::memory_order_relaxed);
                     break;
                 }
 
+                case SDL_EVENT_JOYSTICK_ADDED:
                 case SDL_EVENT_GAMEPAD_ADDED:
                 case SDL_EVENT_GAMEPAD_REMOVED:
                     refresh_controllers(emuenv->ctrl, *emuenv);

@@ -10,7 +10,7 @@
     <x>0</x>
     <y>0</y>
     <width>780</width>
-    <height>676</height>
+    <height>912</height>
    </rect>
   </property>
   <property name="minimumSize">
@@ -698,6 +698,30 @@ QGroupBox[flat=&quot;true&quot;]::title {
                       <string>Asynchronous Pipeline Compilation</string>
                      </property>
                     </widget>
+                   </item>
+                   <item>
+                    <widget class="QCheckBox" name="accurate_thread_scheduling">
+                     <property name="text">
+                      <string>Accurate Thread Scheduling</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item>
+                    <layout class="QHBoxLayout" name="guest_cores_layout">
+                     <property name="spacing">
+                      <number>8</number>
+                     </property>
+                     <item>
+                      <widget class="QLabel" name="label_guest_cores">
+                       <property name="text">
+                        <string>Guest CPU Cores</string>
+                       </property>
+                      </widget>
+                     </item>
+                     <item>
+                      <widget class="QComboBox" name="guest_cores_box"/>
+                     </item>
+                    </layout>
                    </item>
                    <item>
                     <layout class="QHBoxLayout" name="memory_mapping_layout">

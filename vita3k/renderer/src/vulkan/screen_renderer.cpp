@@ -230,7 +230,12 @@ bool ScreenRenderer::setup() {
 
     create_render_pass();
 
-    create_swapchain();
+    try {
+        create_swapchain();
+    } catch (const vk::SystemError &error) {
+        LOG_ERROR("Could not create the swapchain: {}", error.what());
+        return false;
+    }
 
     // these functions do not need to be called when the swapchain is resized
     create_surface_image();
@@ -252,6 +257,9 @@ void ScreenRenderer::create_swapchain() {
         extent.height = std::clamp<uint32_t>(static_cast<uint32_t>(frame_host->drawable_height()), surface_capabilities.minImageExtent.height, surface_capabilities.maxImageExtent.height);
     }
 
+    confirmed_window_size = vk::Extent2D{};
+    swapchain_surface_extent = surface_capabilities.currentExtent;
+    surface_check_countdown = 15;
     if (extent.width == 0 || extent.height == 0)
         return;
 
@@ -262,15 +270,35 @@ void ScreenRenderer::create_swapchain() {
     // Create Swapchain
     {
         vk::ImageUsageFlags surface_usage = vk::ImageUsageFlagBits::eColorAttachment;
-        vk::ImageUsageFlags fsr_flags = vk::ImageUsageFlagBits::eTransferDst;
-        if (!state.is_adreno_turnip)
+        support_swapchain_transfer_dst = static_cast<bool>(surface_capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferDst);
+        if (support_swapchain_transfer_dst)
+            surface_usage |= vk::ImageUsageFlagBits::eTransferDst;
+        if (surface_capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc)
+            surface_usage |= vk::ImageUsageFlagBits::eTransferSrc;
+        // FSR's sharpening pass declares an rgba8 storage image so it can only write an R8G8B8A8 swapchain directly.
+        // Any other swapchain (BGRA on most desktops) gets the sharpened image through a blit.
+        const vk::FormatFeatureFlags swapchain_features = state.physical_device.getFormatProperties(surface_format.format).optimalTilingFeatures;
+        const vk::FormatFeatureFlags rgba_features = state.physical_device.getFormatProperties(vk::Format::eR8G8B8A8Unorm).optimalTilingFeatures;
+        swapchain_has_storage = surface_format.format == vk::Format::eR8G8B8A8Unorm
             // workaround for a Turnip driver bug: adding storage flag here breaks the swapchain
-            // and fsr works fine without this flag on Adreno
-            fsr_flags |= vk::ImageUsageFlagBits::eStorage;
+            && !state.is_adreno_turnip
+            && !swapchain_storage_refused
+            && static_cast<bool>(surface_capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eStorage)
+            && static_cast<bool>(swapchain_features & vk::FormatFeatureFlagBits::eStorageImage);
+        if (swapchain_has_storage)
+            surface_usage |= vk::ImageUsageFlagBits::eStorage;
 
-        if (surface_capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eStorage)
-            // needed for FSR
-            surface_usage |= fsr_flags;
+        constexpr vk::FormatFeatureFlags intermediate_features = vk::FormatFeatureFlagBits::eStorageImage | vk::FormatFeatureFlagBits::eSampledImage;
+        constexpr vk::FormatFeatureFlags blit_source_features = vk::FormatFeatureFlagBits::eTransferSrc | vk::FormatFeatureFlagBits::eBlitSrc;
+        swapchain_supports_fsr = support_swapchain_transfer_dst
+            && static_cast<bool>(swapchain_features & vk::FormatFeatureFlagBits::eTransferDst)
+            && (rgba_features & intermediate_features) == intermediate_features
+            && (swapchain_has_storage || ((rgba_features & blit_source_features) == blit_source_features && static_cast<bool>(swapchain_features & vk::FormatFeatureFlagBits::eBlitDst)));
+
+        LOG_INFO("swapchain: format={} colorspace={} extent={}x{} supportedUsage=0x{:X} chosenUsage=0x{:X} images={} currentTransform={} usedTransform=Identity",
+            vk::to_string(surface_format.format), vk::to_string(surface_format.colorSpace), extent.width, extent.height,
+            static_cast<uint32_t>(surface_capabilities.supportedUsageFlags), static_cast<uint32_t>(surface_usage),
+            swapchain_size, vk::to_string(surface_capabilities.currentTransform));
 
         vk::CompositeAlphaFlagBitsKHR comp_alpha = vk::CompositeAlphaFlagBitsKHR::eOpaque;
         if (!(surface_capabilities.supportedCompositeAlpha & comp_alpha))
@@ -291,7 +319,23 @@ void ScreenRenderer::create_swapchain() {
             .clipped = true,
         };
 
-        swapchain = state.device.createSwapchainKHR(swapchain_info);
+        try {
+            swapchain = state.device.createSwapchainKHR(swapchain_info);
+        } catch (const vk::SystemError &error) {
+            if (!swapchain_has_storage)
+                throw;
+            LOG_WARN("The driver refused a swapchain with storage usage ({}); trying again without it, FSR will blit its output", error.what());
+            swapchain_storage_refused = true;
+#ifdef __ANDROID__
+            const bool new_surface = true;
+#else
+            const bool new_surface = error.code() == vk::Result::eErrorSurfaceLostKHR;
+#endif
+            if (new_surface && !create())
+                throw;
+            create_swapchain();
+            return;
+        }
     }
 
     // Get Swapchain Images
@@ -326,7 +370,10 @@ void ScreenRenderer::create_swapchain() {
     }
 
     if (filter) {
-        if (command_buffers.size() < swapchain_size) {
+        if (filter->get_name() == "FSR" && !swapchain_supports_fsr) {
+            // the new swapchain cannot take FSR's output
+            set_filter("Bilinear");
+        } else if (command_buffers.size() < swapchain_size) {
             // if the swapchain size increased, we need to reset the filter
             std::string filter_name{ filter->get_name() };
             filter.reset();
@@ -355,7 +402,7 @@ void ScreenRenderer::destroy_swapchain() {
 }
 
 void ScreenRenderer::cleanup() {
-    state.device.waitIdle();
+    state.wait_gpu_idle();
 
     filter.reset();
 
@@ -389,13 +436,12 @@ void ScreenRenderer::cleanup() {
     state.device.destroy(swapchain);
     swapchain = nullptr;
 
-    for (uint32_t i = 0; i <= swapchain_size; i++) {
-        if (i != swapchain_size)
-            state.device.destroy(fences[i]);
-
-        state.device.destroy(image_acquired_semaphores[i]);
-        state.device.destroy(image_ready_semaphores[i]);
-    }
+    for (vk::Fence fence : fences)
+        state.device.destroy(fence);
+    for (vk::Semaphore semaphore : image_acquired_semaphores)
+        state.device.destroy(semaphore);
+    for (vk::Semaphore semaphore : image_ready_semaphores)
+        state.device.destroy(semaphore);
     fences.clear();
     image_acquired_semaphores.clear();
     image_ready_semaphores.clear();
@@ -446,6 +492,7 @@ bool ScreenRenderer::acquire_swapchain_image() {
         if (acquire_result == vk::Result::eErrorOutOfDateKHR
             || acquire_result == vk::Result::eErrorSurfaceLostKHR) {
             need_rebuild = true;
+            rebuild_reason = acquire_result == vk::Result::eErrorOutOfDateKHR ? "acquire: out of date" : "acquire: surface lost";
             need_surface_recreate = acquire_result == vk::Result::eErrorSurfaceLostKHR;
         } else {
             LOG_WARN("Failed to get next image. Error: {}", vk::to_string(acquire_result));
@@ -456,8 +503,10 @@ bool ScreenRenderer::acquire_swapchain_image() {
         return false;
     }
 
-    if (acquire_result == vk::Result::eSuboptimalKHR)
-        need_rebuild = !surface_matches_window_size();
+    if (acquire_result == vk::Result::eSuboptimalKHR && note_size_mismatch(!surface_matches_window_size())) {
+        need_rebuild = true;
+        rebuild_reason = "suboptimal + persistent size mismatch";
+    }
 
     // wait for the previous frame using this image to finish
     auto result = state.device.waitForFences(fences[swapchain_image_idx], VK_TRUE, next_image_timeout);
@@ -524,7 +573,15 @@ void ScreenRenderer::render(vk::ImageView image_view, vk::ImageLayout layout, co
     // if there is too much load on the GPU, it just drops any render pass with ImGui graphics in it....
     // I still don't know exactly why
     // so as a partial fix, render the gui and screen in different render passes
-    if (state.is_adreno_stock) {
+    const bool keep_single_pass = state.mapping_method == MappingMethod::PageTable
+        || state.mapping_method == MappingMethod::NativeBuffer;
+    if (state.is_adreno_stock && keep_single_pass) {
+        static bool logged_single_pass = false;
+        if (!logged_single_pass) {
+            logged_single_pass = true;
+            LOG_INFO("present: SINGLE-PASS mode active (game + GUI in one render pass, PT/NB on stock Adreno)");
+        }
+    } else if (state.is_adreno_stock) {
         current_cmd_buffer.endRenderPass();
         pass_info.renderPass = stock_adreno_pass;
         current_cmd_buffer.beginRenderPass(pass_info, vk::SubpassContents::eInline);
@@ -547,14 +604,14 @@ void ScreenRenderer::swap_window() {
         = { vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eTransfer };
     submit_info.setWaitSemaphores(wait_semaphores);
     submit_info.setWaitDstStageMask(dst_masks);
-    submit_info.setSignalSemaphores(image_ready_semaphores[current_frame]);
+    submit_info.setSignalSemaphores(image_ready_semaphores[swapchain_image_idx]);
     submit_info.setCommandBuffers(current_cmd_buffer);
     state.general_queue.submit(submit_info, fences[swapchain_image_idx]);
 
     // then present the surface
     vk::PresentInfoKHR present_info{
         .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &image_ready_semaphores[current_frame],
+        .pWaitSemaphores = &image_ready_semaphores[swapchain_image_idx],
         .swapchainCount = 1,
         .pSwapchains = &swapchain,
         .pImageIndices = &swapchain_image_idx,
@@ -562,9 +619,13 @@ void ScreenRenderer::swap_window() {
 
     auto result = state.general_queue.presentKHR(&present_info);
     if (result == vk::Result::eSuboptimalKHR) {
-        need_rebuild = !surface_matches_window_size();
+        if (note_size_mismatch(!surface_matches_window_size())) {
+            need_rebuild = true;
+            rebuild_reason = "present: suboptimal + persistent size mismatch";
+        }
     } else if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eErrorSurfaceLostKHR) {
         need_rebuild = true;
+        rebuild_reason = result == vk::Result::eErrorOutOfDateKHR ? "present: out of date" : "present: surface lost";
         need_surface_recreate = result == vk::Result::eErrorSurfaceLostKHR;
     } else if (result != vk::Result::eSuccess) {
         LOG_ERROR("Could not present KHR.");
@@ -582,7 +643,7 @@ void ScreenRenderer::set_filter(const std::string_view &filter) {
         return;
 
     this->filter.reset();
-    if (filter == "FSR")
+    if (filter == "FSR" && swapchain_supports_fsr)
         this->filter = std::make_unique<FSRScreenFilter>(*this);
     else if (filter == "FXAA")
         this->filter = std::make_unique<FXAAScreenFilter>(*this);
@@ -666,19 +727,19 @@ void ScreenRenderer::create_render_pass() {
 
     default_render_pass = state.device.createRenderPass(pass_info);
 
-    // renderpass after post processing filter
+    // renderpass after post processing filter which wrote the swapchain image from a compute shader or a blit
+    dependency.srcStageMask |= vk::PipelineStageFlagBits::eTransfer;
+    dependency.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
     color_attachment
         .setLoadOp(vk::AttachmentLoadOp::eLoad)
         .setInitialLayout(vk::ImageLayout::eGeneral);
     post_filter_render_pass = state.device.createRenderPass(pass_info);
 
-#ifdef __ANDROID__
     if (state.is_adreno_stock) {
         // used to fix an adreno driver bug
         color_attachment.setInitialLayout(vk::ImageLayout::ePresentSrcKHR);
         stock_adreno_pass = state.device.createRenderPass(pass_info);
     }
-#endif
 }
 
 void ScreenRenderer::create_surface_image() {
@@ -697,8 +758,21 @@ bool ScreenRenderer::ensure_swapchain() {
     if (!window_has_drawable_size(state))
         return false;
 
-    if (!need_rebuild && !need_surface_recreate && swapchain && surface_matches_window_size())
-        return true;
+    if (!need_rebuild && !need_surface_recreate && swapchain) {
+#ifdef __ANDROID__
+        const bool surface_changed = android_surface_changed();
+#else
+        constexpr bool surface_changed = false;
+#endif
+        if (surface_changed) {
+            rebuild_reason = "surface resized";
+        } else {
+            // A one-frame disagreement between what Vulkan reports as the surface extent and what the window reports as its client size is not a resize
+            if (!note_size_mismatch(!surface_matches_window_size()))
+                return true;
+            rebuild_reason = "persistent window size mismatch";
+        }
+    }
 
     if (!rebuild_swapchain_if_visible()) {
         need_rebuild = true;
@@ -710,22 +784,52 @@ bool ScreenRenderer::ensure_swapchain() {
     return true;
 }
 
+bool ScreenRenderer::note_size_mismatch(bool mismatched) {
+    if (!mismatched) {
+        size_mismatch_frames = 0;
+        return false;
+    }
+    return ++size_mismatch_frames >= 4;
+}
+
 bool ScreenRenderer::rebuild_swapchain_if_visible() {
     if (!window_has_drawable_size(state))
         return false;
 
-    state.device.waitIdle();
-    destroy_swapchain();
+    // This is the most expensive thing the emulator does outside loading
+    // it idles the device, which stalls the vblank thread too
+    auto *frame_host = static_cast<renderer::State &>(state).frame;
+    const auto rebuild_start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point idled, destroyed;
+    // a lost surface (an Android app switch, a closing window) or a lost device throws out of these calls
+    try {
+        state.device.waitIdle();
+        idled = std::chrono::steady_clock::now();
+        destroy_swapchain();
+        destroyed = std::chrono::steady_clock::now();
 
 #ifdef __ANDROID__
-    if (!create())
-        return false;
+        if (!create())
+            return false;
 #else
-    if (need_surface_recreate && !create())
-        return false;
+        if (need_surface_recreate && !create())
+            return false;
 #endif
 
-    create_swapchain();
+        create_swapchain();
+    } catch (const vk::SystemError &error) {
+        LOG_WARN("[SWAPCHAIN] rebuild ({}) failed: {}", rebuild_reason, error.what());
+        return false;
+    }
+    const auto created = std::chrono::steady_clock::now();
+    const auto ms = [](auto a, auto b) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(b - a).count() / 1000.0;
+    };
+    LOG_WARN("[SWAPCHAIN] rebuild ({}): window={}x{} -> swapchain={}x{} | waitIdle={:.1f}ms destroy={:.1f}ms create={:.1f}ms total={:.1f}ms",
+        rebuild_reason, frame_host->drawable_width(), frame_host->drawable_height(),
+        extent.width, extent.height, ms(rebuild_start, idled), ms(idled, destroyed),
+        ms(destroyed, created), ms(rebuild_start, created));
+    size_mismatch_frames = 0;
     return static_cast<bool>(swapchain);
 }
 
@@ -734,8 +838,42 @@ bool ScreenRenderer::surface_matches_window_size() {
     if (frame_host->drawable_width() == 0 || frame_host->drawable_height() == 0)
         return true;
 
-    return extent.width == static_cast<uint32_t>(frame_host->drawable_width())
-        && extent.height == static_cast<uint32_t>(frame_host->drawable_height());
+    const vk::Extent2D window_size{ static_cast<uint32_t>(frame_host->drawable_width()), static_cast<uint32_t>(frame_host->drawable_height()) };
+    if (window_size == extent || window_size == confirmed_window_size)
+        return true;
+
+    // Qt's scaled window size can differ from the window's real size (fractional scaling on Linux)
+    // and the surface extent is the one the swapchain has to match
+    vk::Extent2D surface_extent{};
+    try {
+        surface_extent = state.physical_device.getSurfaceCapabilitiesKHR(surface).currentExtent;
+    } catch (const vk::SystemError &) {
+        return false;
+    }
+    if (surface_extent.width == std::numeric_limits<uint32_t>::max() || surface_extent != extent)
+        return false;
+#ifdef __ANDROID__
+    // a window of the other orientation is a rotation the swapchain has not followed (it's never a scaling difference)
+    if ((window_size.width > window_size.height) != (extent.width > extent.height))
+        return false;
+#endif
+
+    confirmed_window_size = window_size;
+    return true;
 }
+
+#ifdef __ANDROID__
+bool ScreenRenderer::android_surface_changed() {
+    if (--surface_check_countdown > 0)
+        return false;
+    surface_check_countdown = 15;
+
+    try {
+        return state.physical_device.getSurfaceCapabilitiesKHR(surface).currentExtent != swapchain_surface_extent;
+    } catch (const vk::SystemError &) {
+        return false;
+    }
+}
+#endif
 
 } // namespace renderer::vulkan

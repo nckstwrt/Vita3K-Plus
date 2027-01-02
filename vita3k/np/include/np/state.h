@@ -22,13 +22,17 @@
 
 #include <mem/util.h> // Address.
 
+#include <condition_variable>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 struct SceNpServiceStateCallback {
     Address pc;
     Address data;
+    bool delivered = false;
+    uint32_t last_state = 0;
 };
 
 typedef std::map<int, SceNpServiceStateCallback> np_callbacks;
@@ -70,11 +74,30 @@ enum SceNpServiceState : uint32_t {
     SCE_NP_SERVICE_STATE_ONLINE = 3
 };
 
+struct SceNpMatching2ContextEvent {
+    uint32_t ctx_id;
+    uint32_t event;
+    uint32_t cause;
+    uint32_t error_code;
+};
+
+struct NpMatching2State {
+    std::mutex mutex;
+    Address context_cb_pc = 0;
+    Address context_cb_arg = 0;
+    uint32_t next_ctx_id = 1;
+    std::vector<SceNpMatching2ContextEvent> pending;
+    std::condition_variable cond;
+    std::thread host_thread;
+    bool stop = false;
+};
+
 struct NpState {
     bool inited = false;
     np_callbacks cbs;
     SceUID state_cb_id;
 
     NpTrophyState trophy_state;
+    NpMatching2State matching2;
     np::CommunicationID comm_id;
 };

@@ -1,6 +1,6 @@
 <resources>
     <!-- App name -->
-    <string name="app_name">Vita3K</string>
+    <string name="app_name">Vita3K+</string>
 
     <!-- Common actions -->
     <string name="action_ok">OK</string>
@@ -38,7 +38,7 @@
     <string name="app_action_reset_last_played">Reset Last Played</string>
 
     <!-- Apps list screen -->
-    <string name="apps_list_app_title">Vita3K</string>
+    <string name="apps_list_app_title">Vita3K+</string>
     <plurals name="apps_list_n_selected">
         <item quantity="one">%1$d selected</item>
         <item quantity="other">%1$d selected</item>
@@ -80,6 +80,9 @@
     <string name="app_menu_information">Information</string>
     <string name="app_menu_delete">Delete\u2026</string>
     <string name="app_menu_custom_config">Custom Config</string>
+    <string name="app_menu_create_shortcut">Create Home Screen Shortcut</string>
+    <string name="shortcut_create_requested">Shortcut request sent.</string>
+    <string name="shortcut_create_unsupported">Unable to request a home screen shortcut.</string>
 
     <!-- User management -->
     <string name="user_management_title">User Management</string>
@@ -173,7 +176,7 @@
     <string name="updates_summary_custom_build_with_date">You are currently running a non-official or PR build.\n\nIf you update, you will switch to the latest official build and will no longer be on this custom or PR build.\n\nLatest official build: %1$s\nPublished: %2$s</string>
 
     <!-- Initial setup -->
-    <string name="initial_setup_welcome_title">Welcome to Vita3K</string>
+    <string name="initial_setup_welcome_title">Welcome to Vita3K+</string>
     <string name="initial_setup_welcome_body">Vita3K is an open-source PlayStation Vita emulator written in C++ for Windows, Linux, macOS, and Android. The emulator is still under active development, so feedback and testing are greatly appreciated.</string>
     <string name="initial_setup_piracy_notice">Vita3K does not condone piracy. You must dump your own games.</string>
     <string name="initial_setup_firmware_title">Install Firmware</string>
@@ -388,6 +391,10 @@
     <string name="settings_gpu_disable_surface_sync_desc">Speed hack, disabling turns off surface syncing between CPU and GPU.\nSurface syncing is needed by a few games.\nGives a big performance boost if disabled (in particular when upscaling is on).</string>
     <string name="settings_gpu_async_pipeline">Asynchronous Pipeline Compilation</string>
     <string name="settings_gpu_async_pipeline_desc">Allow pipelines to be compiled concurrently on multiple concurrent threads.\nThis decreases pipeline compilation stutter at the cost of temporary graphical glitches.</string>
+    <string name="settings_gpu_accurate_scheduling">Accurate Thread Scheduling</string>
+    <string name="settings_gpu_accurate_scheduling_desc">Run guest threads one at a time in priority order, closer to real hardware.\nFixes hangs/deadlocks in some games (e.g. cutscene freezes) at a possible performance cost.</string>
+    <string name="settings_gpu_guest_cores">Guest CPU Cores</string>
+    <string name="settings_gpu_guest_cores_desc">Number of guest threads at the default CPU affinity that may run at the same time when Accurate Thread Scheduling is on. A PS Vita gives games three cores, so 3 is the default.\nSome games crash while loading when their threads run in parallel (e.g., Sonic &amp; All-Stars Racing Transformed): set 1 in their Custom Config to fix them, at a performance cost.</string>
     <string name="settings_gpu_screen_filter">Screen Filter</string>
     <string name="settings_gpu_screen_filter_desc">Select the final image filter to apply.</string>
     <string name="settings_gpu_resolution">Internal Resolution Upscaling</string>
@@ -408,6 +415,13 @@
     <string name="settings_gpu_turbo_mode_desc">Provides a way to force the GPU to run at the maximum possible clocks. Thermal constraints will still be applied.</string>
     <string name="settings_gpu_shader_cache">Enable Shader Cache</string>
     <string name="settings_gpu_shader_cache_desc">Enable shader caching. Reduces stuttering on subsequent runs.</string>
+    <string name="settings_gpu_clear_shader_cache">Clear Shader Cache</string>
+    <string name="settings_gpu_clear_shader_cache_summary">Deletes cached shaders for all games</string>
+    <string name="settings_gpu_clear_shader_cache_action">Clear</string>
+    <string name="settings_gpu_clear_shader_cache_desc">Deletes the compiled shader cache for every game. Shaders are recompiled the next time each game runs, so the first run after clearing will stutter more. Use this if a game renders incorrectly after an emulator update. To clear a single game instead, use Shader Cache in that game\'s menu.</string>
+    <string name="settings_gpu_clear_shader_cache_confirm">Delete cached shaders for all games. They will be recompiled the next time each game runs.</string>
+    <string name="settings_gpu_clear_shader_cache_done">Shader cache cleared.</string>
+    <string name="settings_gpu_clear_shader_cache_empty">There was no shader cache to clear.</string>
     <string name="settings_gpu_spirv_shader">Use SPIR-V Shader (deprecated)</string>
     <string name="settings_gpu_spirv_shader_desc">Pass generated Spir-V shader directly to driver.\nNote that some beneficial extensions will be disabled, and not all GPUs are compatible with this.</string>
     <string name="settings_gpu_memory_mapping">Memory Mapping</string>
@@ -474,7 +488,7 @@
     <string name="settings_system_enter_circle">Circle</string>
     <string name="settings_system_enter_cross">Cross</string>
     <string name="settings_system_pstv_mode">PlayStation TV Mode (PSTV)</string>
-    <string name="settings_system_pstv_mode_desc">Enable PlayStation TV mode.</string>
+    <string name="settings_system_pstv_mode_desc">Makes games detect a PlayStation TV with a DualShock controller. Some games only accept L2/R2 and L3/R3 in this mode, and some change their controls. Takes effect the next time a game starts.</string>
     <string name="settings_system_show_mode">Show Mode</string>
     <string name="settings_system_show_mode_desc">Enable Show Mode.</string>
     <string name="settings_system_demo_mode">Demo Mode</string>
@@ -522,6 +536,8 @@
     <string name="settings_controls_l3r3_desc">Add the stick-click buttons to the touch overlay.</string>
     <string name="settings_controls_touch_switch">Show Touchscreen Switch</string>
     <string name="settings_controls_touch_switch_desc">Show the button that switches between front and rear touch input.</string>
+    <string name="settings_controls_touch_switch_tilt">Tilt in Touchscreen Switch</string>
+    <string name="settings_controls_touch_switch_tilt_desc">Add a T step to the touchscreen switch, after F, B and F+B. In that step, touching the screen tilts the console towards your finger instead of touching it, for games that need the motion sensor. It only works when neither this device nor the controller has a gyroscope.</string>
     <string name="settings_controls_hide_toggle">Show Hide Toggle</string>
     <string name="settings_controls_hide_toggle_desc">Show the button that temporarily hides the on-screen controls.</string>
     <string name="settings_controls_scale">Overlay Scale</string>
@@ -554,6 +570,8 @@
     <string name="settings_controls_multiplier_value">%1$.1fx</string>
     <string name="settings_controls_disable_motion">Disable Motion Controls</string>
     <string name="settings_controls_disable_motion_desc">Ignore controller and device motion sensors for games that expect gyro or accelerometer input.</string>
+    <string name="settings_controls_swap_triggers">Swap L1/R1 with L2/R2</string>
+    <string name="settings_controls_swap_triggers_desc">The controller\'s triggers press L1/R1 (the Vita\'s L and R buttons) and its shoulder buttons press L2/R2. Useful for racing games and shooters.</string>
     <string name="settings_controls_capture_button_prompt">Press a controller button now, or choose a mapping from the list below.</string>
     <string name="settings_controls_capture_axis_prompt">Move a controller stick or trigger now, or choose a mapping from the list below.</string>
     <string name="settings_controls_capture_listening">Listening for controller input...</string>
@@ -617,6 +635,7 @@
     <string name="settings_emulator_share_log_desc">Open Android’s share sheet for the current Vita3K log file so it can be sent to Discord or another app.</string>
     <string name="settings_emulator_storage_folder_resolve_failed">Failed to resolve the selected storage folder.</string>
     <string name="settings_emulator_storage_folder_change_failed">Failed to switch the emulator storage folder.</string>
+    <string name="settings_emulator_not_ready">The emulator core could not start, so the settings cannot be loaded. Check the storage folder, then restart the app.</string>
     <string name="settings_emulator_storage_folder_change_success">Switched emulator storage folder to %1$s.</string>
     <string name="settings_emulator_stretch_display">Stretch the Display Area</string>
     <string name="settings_emulator_stretch_display_desc">Stretch the display area to fill the entire window, ignoring the original aspect ratio.</string>
@@ -743,4 +762,11 @@
     <string name="trophy_detail_earned_label">Earned</string>
     <string name="trophy_detail_description_label">Details</string>
     <string name="trophy_not_yet_earned">Not yet earned</string>
+
+    <string name="settings_emulator_browse_files">Browse Vita files</string>
+    <string name="settings_emulator_browse_files_value">Open the emulator storage in the system file browser</string>
+    <string name="settings_emulator_browse_files_desc">Opens the Vita3K+ storage folder (games, saves, config, logs) in the system document browser. The same folder also appears as \"Vita3K+\" in the sidebar of the system file picker, and in file managers that support document providers such as Solid Explorer, MiXplorer, Total Commander, etc.</string>
+    <string name="settings_emulator_browse_files_unavailable">No document browser found on this device. Vita3K+ still appears as a storage location in the sidebar of the system file picker, and in file managers that support document providers.</string>
+    <string name="documents_root_summary">Games, saves, config and logs</string>
+    <string name="documents_storage_root_summary">Games and saves (custom storage folder)</string>
 </resources>

@@ -17,11 +17,17 @@
 
 #include <cpu/disasm/functions.h>
 #include <cpu/functions.h>
+
+#include <algorithm>
+#include <atomic>
 #include <cpu/impl/dynarmic_cpu.h>
 #include <cpu/impl/interface.h>
 #include <cpu/state.h>
+#include <mem/functions.h>
 #include <mem/ptr.h>
+#include <string>
 #include <util/types.h>
+#include <vector>
 
 #include <memory>
 #include <string>
@@ -140,6 +146,16 @@ void trigger_breakpoint(CPUState &state) {
     state.cpu->trigger_breakpoint();
 }
 
+static std::atomic<bool> g_breakpoints_halt{ false };
+
+void set_breakpoints_halt(bool halt) {
+    g_breakpoints_halt.store(halt, std::memory_order_relaxed);
+}
+
+bool breakpoints_halt() {
+    return g_breakpoints_halt.load(std::memory_order_relaxed);
+}
+
 void set_log_code(CPUState &state, bool log) {
     state.cpu->set_log_code(log);
 }
@@ -169,10 +185,18 @@ void invalidate_jit_cache(CPUState &state, Address start, size_t length) {
 }
 
 std::string disassemble(CPUState &state, uint64_t at, bool thumb, uint16_t *insn_size) {
-    MemState &mem = *state.mem;
-    const uint8_t *const code = Ptr<const uint8_t>(static_cast<Address>(at)).get(mem);
-    const size_t buffer_size = GiB(4) - at;
-    return disassemble(state.disasm, code, buffer_size, at, thumb, insn_size);
+    uint8_t code[4];
+    size_t code_size = 0;
+    if (at <= GiB(4) - 4 && debug_safe_copy_guest(*state.mem, static_cast<Address>(at), code, 4))
+        code_size = 4;
+    else if (thumb && at <= GiB(4) - 2 && debug_safe_copy_guest(*state.mem, static_cast<Address>(at), code, 2))
+        code_size = 2;
+    if (code_size == 0) {
+        if (insn_size)
+            *insn_size = 0;
+        return "unmapped";
+    }
+    return disassemble(state.disasm, code, code_size, at, thumb, insn_size);
 }
 
 std::string disassemble(CPUState &state, uint64_t at, uint16_t *insn_size) {
@@ -208,4 +232,17 @@ void set_current_cpu_state(CPUState *state) {
 
 CPUState *get_current_cpu_state() {
     return current_cpu_state;
+}
+
+static thread_local uint32_t last_import_nid = 0;
+static thread_local uint32_t last_import_lr = 0;
+
+void set_last_import_call(uint32_t nid, uint32_t lr) {
+    last_import_nid = nid;
+    last_import_lr = lr;
+}
+
+void get_last_import_call(uint32_t &nid, uint32_t &lr) {
+    nid = last_import_nid;
+    lr = last_import_lr;
 }

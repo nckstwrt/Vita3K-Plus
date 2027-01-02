@@ -22,6 +22,21 @@
 
 #include <mutex>
 
+static thread_local bool g_in_callback_wait = false;
+
+bool thread_in_callback_wait() {
+    return g_in_callback_wait;
+}
+
+CallbackWaitScope::CallbackWaitScope(bool enabled)
+    : previous(g_in_callback_wait) {
+    g_in_callback_wait = enabled;
+}
+
+CallbackWaitScope::~CallbackWaitScope() {
+    g_in_callback_wait = previous;
+}
+
 uint32_t process_callbacks(KernelState &kernel, SceUID thread_id) {
     ThreadStatePtr thread = kernel.get_thread(thread_id);
     if (thread->is_processing_callbacks)
@@ -29,7 +44,12 @@ uint32_t process_callbacks(KernelState &kernel, SceUID thread_id) {
 
     thread->is_processing_callbacks = true;
     uint32_t num_callbacks_processed = 0;
-    for (CallbackPtr &cb : thread->callbacks) {
+    std::vector<CallbackPtr> callbacks;
+    {
+        const std::lock_guard lock(kernel.mutex);
+        callbacks = thread->callbacks;
+    }
+    for (const CallbackPtr &cb : callbacks) {
         if (cb->is_executable()) {
             std::string name = cb->get_name();
             cb->execute(kernel, [name]() {
@@ -86,16 +106,23 @@ uint32_t Callback::get_num_notifications() {
 }
 
 void Callback::execute(KernelState &kernel, const std::function<void()> &deleter) {
-    std::lock_guard lock(this->_mutex);
-    if (!this->is_notified())
-        return;
+    std::vector<uint32_t> args;
+    {
+        std::lock_guard lock(this->_mutex);
+        if (!this->is_notified())
+            return;
 
-    std::vector<uint32_t> args = { (uint32_t)(this->notifier_id), this->num_notifications, (uint32_t)this->notification_arg, this->userdata.address() };
-    int ret = kernel.get_thread(this->thread_id)->run_callback(this->cb_func.address(), args);
+        args = { (uint32_t)(this->notifier_id), this->num_notifications, (uint32_t)this->notification_arg, this->userdata.address() };
+        this->reset(); // Callbacks return to their default state after running
+    }
+
+    const ThreadStatePtr thread = kernel.get_thread(this->thread_id);
+    if (!thread)
+        return;
+    int ret = thread->run_callback(this->cb_func.address(), args);
     if (ret != 0) {
         deleter();
     }
-    this->reset(); // Callbacks return to their default state after running
 }
 
 /** Private methods **/
